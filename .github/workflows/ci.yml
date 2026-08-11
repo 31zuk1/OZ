@@ -1,0 +1,76 @@
+name: OZ Kernel checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quality-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      POSTGRES_DB: oz_ci
+      POSTGRES_USER: oz_ci
+      POSTGRES_PASSWORD: oz-ci-postgres-development-only
+      DATABASE_URL: postgresql+psycopg://oz_ci:oz-ci-postgres-development-only@127.0.0.1:5432/oz_ci
+      S3_ENDPOINT_URL: http://127.0.0.1:8333
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY_ID: oz-ci-access-development-only
+      S3_SECRET_ACCESS_KEY: oz-ci-secret-development-only
+      S3_FORCE_PATH_STYLE: "true"
+      S3_BUCKET_PUBLIC_RAW: oz-ci-public-raw
+      S3_BUCKET_RESTRICTED_RAW: oz-ci-restricted-raw
+      S3_BUCKET_DERIVED: oz-ci-derived
+      S3_BUCKET_EXPORTS: oz-ci-exports
+      OZ_OBJECT_DATA_ROOT: ${{ runner.temp }}/oz-kernel/object-data
+      OZ_POSTGRES_DATA_ROOT: ${{ runner.temp }}/oz-kernel/postgres-data
+      OZ_SCRATCH_ROOT: ${{ runner.temp }}/oz-kernel/scratch
+      OZ_MAX_DOWNLOAD_BYTES: "10485760"
+      OZ_HTTP_TIMEOUT_SECONDS: "10"
+      OZ_USER_AGENT: OZ-Kernel-CI/0.1
+      OZ_POSTGRES_BIND_HOST: 127.0.0.1
+      OZ_S3_BIND_HOST: 127.0.0.1
+      OZ_RUN_INTEGRATION: "1"
+      OZ_RUN_COMPOSE_PERSISTENCE: "1"
+      OZ_INTEGRATION_COMPOSE_SAFE: "1"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: 0.9.18
+          enable-cache: true
+
+      - name: Sync locked Python environment
+        run: uv sync --frozen --all-groups
+
+      - name: Prepare disposable bind roots
+        run: mkdir -p "$OZ_OBJECT_DATA_ROOT" "$OZ_POSTGRES_DATA_ROOT" "$OZ_SCRATCH_ROOT"
+
+      - name: Validate Compose configuration
+        run: docker compose config --quiet
+
+      - name: Start PostgreSQL and SeaweedFS
+        run: docker compose up -d --wait --wait-timeout 180
+
+      - name: Run format, lint, type, unit, and integration checks
+        run: ./scripts/check.sh
+
+      - name: Show service diagnostics on failure
+        if: failure()
+        run: |
+          docker compose ps
+          docker compose logs --no-color --tail=300
+
+      - name: Stop services without deleting bind-mounted data
+        if: always()
+        run: docker compose down --remove-orphans
