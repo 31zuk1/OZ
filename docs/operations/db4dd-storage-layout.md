@@ -2,13 +2,19 @@
 
 ## 現在確認できていること
 
-2026-08-11のpreflightは `db4dd` ではなく、`haramizukinoMacBook-Air.local` というmacOS開発機で実行された。開発機ではLinux用の `lsblk` と `findmnt` および `smartctl` を利用できず、約460 GiBのlocal APFS containerしか観測していない。Docker CLIは初期PATH外だったが、後にDocker Desktop同梱版を確認し、Compose E2Eには使用できた。
+2026-08-11にSSH経由のread-only preflightを実際の `db4dd` で実行した。format、partition、mount、既存data、sudo、serviceの変更は行っていない。詳細な観測結果はgit管理外の `.local/reports/preflight.md` にある。
 
-したがって、約14TB HDDのdevice、filesystem、UUID、mount point、空き容量、およびPostgreSQL向けSSD/NVMeは**未確認**である。macOS開発diskをproduction候補として扱わず、本文のpath templateを実在pathと見なして設定しない。詳細な観測結果はgit管理外の `.local/reports/preflight.md` にある。
+| 用途候補 | device | 観測結果 | 判断 |
+|---|---|---|---|
+| raw object | `/dev/sda2` | TOSHIBA MG08ACA16TE、14.6 TiB SATA HDD、ext4、UUID `ba06b83d-9916-4ea9-be65-e61f24d4c2f4`、`/` にmount、約13.7 TiB空き | 容量上の候補。ただしOS/rootと同じfilesystemであり、容量枯渇の影響分離がない |
+| PostgreSQL | `/dev/sdb` | Crucial CT500MX500SSD1、465.8 GiB SATA SSD、partition/filesystem/UUID/mountpointなし | 性能上の候補。使用には明示承認したpartition/format/mount作業が必要 |
+| scratch | `/dev/sda2` または将来確認する別領域 | `/tmp` はtmpfs約31 GiB | 大きなdownloadには `/tmp` を使わず、容量limitを設けた専用directoryを選ぶ |
 
-## db4ddで行うread-only確認
+`smartctl` は未導入だったためSMART情報は取得していない。Docker Engine、Docker Compose、既存OZ、production `.env` も存在しなかった。sourceはsecretなしで `/home/mizuki/OZ` へstage済みで、user領域のpin済みuvとCPython 3.12環境までは構築済みである。Docker導入、SSD初期化、production secret、data root、service起動は未実施である。
 
-管理者が `db4dd` にloginし、次を読み取り専用で実行する。出力にserial number等の公開不要情報が含まれる場合は、repositoryへcommitせず管理者用記録に保管する。
+## 再確認に使うread-only command
+
+配置変更前と定期監査時には次を読み取り専用で再実行する。出力にserial number等の公開不要情報が含まれる場合は、repositoryへcommitせず管理者用記録に保管する。
 
 ```bash
 hostname
@@ -43,10 +49,10 @@ sudo smartctl -a /dev/<scanで確認したcandidate-ssd-or-nvme>
 - SMART/OS logに未解決のmedia error、reallocated/pending sector、I/O error等がない。健康判定は数値だけで自動確定せず管理者が行う。
 - root filesystem、removable一時mount、既存業務data directoryを無断で流用しない。
 
-承認後の値は次の形になるが、`<...>` は意図的なtemplateであり実値ではない。
+`/dev/sda2` の既存root filesystemが承認された場合のproduction directoryは、home直下ではなく専用service pathを管理者が作成し、容量監視を付ける。次は候補であり、directoryはまだ存在しない。
 
 ```dotenv
-OZ_OBJECT_DATA_ROOT=<administrator-confirmed-existing-hdd-mount>/oz/object-data
+OZ_OBJECT_DATA_ROOT=/srv/oz/object-data
 ```
 
 SeaweedFSが使うsubdirectoryはCompose定義の配下に閉じ込める。applicationはこのpathをDBへ保存せず、S3 API経由のbucket/object keyだけを扱う。
@@ -61,9 +67,7 @@ SSD/NVMeと思われるfilesystemのうち、次を満たす既存mountを候補
 - I/O contentionが大きい別workloadと無断で共用せず、free spaceとlatencyを監視できる。
 - backup先とは別failure domainである。SSDに置くこと自体はbackupにならない。
 
-```dotenv
-OZ_POSTGRES_DATA_ROOT=<administrator-confirmed-existing-ssd-or-nvme-mount>/oz/postgres-data
-```
+`/dev/sdb` は未初期化なので、mountpointを確定するまで `OZ_POSTGRES_DATA_ROOT` を設定しない。たとえば `/srv/oz/postgres-data` を同じHDD上に先行作成すると、SSDを選んだ意味が失われ、後の停止移行が必要になる。production ingest開始前にSSDの既存data/signature確認、partition table、filesystem、mount options、UUIDによる永続mount、owner/modeを人間がreviewする。
 
 running PostgreSQL data directoryを通常のfile copyだけでbackupしない。backup/restoreは [PostgreSQL backup and restore](postgresql-backup-restore.md) に従う。
 
@@ -77,8 +81,10 @@ scratchは成功・失敗後にcleanupされる一時領域であり、object st
 - reboot時cleanupに依存せず、applicationが正常系・異常系でcleanupする。stale fileを消すときは活動中processと区別し、ageだけで無断削除しない。
 
 ```dotenv
-OZ_SCRATCH_ROOT=<administrator-confirmed-scratch-mount>/oz/scratch
+OZ_SCRATCH_ROOT=/srv/oz/scratch
 ```
+
+これも `/dev/sda2` 上の候補であり、directoryは未作成である。PostgreSQLと別filesystemになるようSSDをscratchへ流用してはいけない。まずPostgreSQL容量を確保し、その後の空き容量と同時ingest上限から配置を決める。
 
 ## 配置決定前の確認記録
 
