@@ -1,0 +1,98 @@
+# db4dd storage layout
+
+## 現在確認できていること
+
+2026-08-11のpreflightは `db4dd` ではなく、`haramizukinoMacBook-Air.local` というmacOS開発機で実行された。開発機ではLinux用の `lsblk` と `findmnt` および `smartctl` を利用できず、約460 GiBのlocal APFS containerしか観測していない。Docker CLIは初期PATH外だったが、後にDocker Desktop同梱版を確認し、Compose E2Eには使用できた。
+
+したがって、約14TB HDDのdevice、filesystem、UUID、mount point、空き容量、およびPostgreSQL向けSSD/NVMeは**未確認**である。macOS開発diskをproduction候補として扱わず、本文のpath templateを実在pathと見なして設定しない。詳細な観測結果はgit管理外の `.local/reports/preflight.md` にある。
+
+## db4ddで行うread-only確認
+
+管理者が `db4dd` にloginし、次を読み取り専用で実行する。出力にserial number等の公開不要情報が含まれる場合は、repositoryへcommitせず管理者用記録に保管する。
+
+```bash
+hostname
+uname -a
+lsblk -o NAME,SIZE,FSTYPE,UUID,MOUNTPOINTS,MODEL
+lsblk -d -o NAME,SIZE,ROTA,TRAN,MODEL,SERIAL
+findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS,AVAIL,USE%
+df -hT
+```
+
+`smartctl` がすでに存在する場合だけ、scan結果で特定したexact deviceに対してread-only情報を取る。device名を推測しない。
+
+```bash
+command -v smartctl
+sudo smartctl --scan-open
+sudo smartctl -a /dev/<scanで確認したcandidate-hdd>
+sudo smartctl -a /dev/<scanで確認したcandidate-ssd-or-nvme>
+```
+
+この確認では `mkfs`、`fdisk`、`parted`、`wipefs`、filesystem resize、mount/umount、`/etc/fstab` 編集、SMART self-test、file移動・削除を行わない。既存mountの変更やdirectory作成にsudoが必要なら、候補選定後に別途exact pathとownerをreviewして承認を得る。
+
+## 候補選定条件
+
+### `OZ_OBJECT_DATA_ROOT` — raw object中心
+
+約14TB HDDと思われるfilesystemのうち、次を満たす既存mountを候補にする。
+
+- `lsblk` のsize、model、transportと `findmnt` のsourceが対応し、管理者が対象diskを確認できる。
+- filesystemとmountが安定しており、UUID等でdevice identityを追跡できる。現在のmount設定をこの作業で変更しない。
+- 既存dataの用途と競合せず、raw corpusの見積り、SeaweedFS metadata、成長分、backup/copy作業分を含むfree-space headroomがある。
+- read-onlyでなく、Docker/SeaweedFSを実行する専用userから必要な範囲だけ書込可能にできる。
+- SMART/OS logに未解決のmedia error、reallocated/pending sector、I/O error等がない。健康判定は数値だけで自動確定せず管理者が行う。
+- root filesystem、removable一時mount、既存業務data directoryを無断で流用しない。
+
+承認後の値は次の形になるが、`<...>` は意図的なtemplateであり実値ではない。
+
+```dotenv
+OZ_OBJECT_DATA_ROOT=<administrator-confirmed-existing-hdd-mount>/oz/object-data
+```
+
+SeaweedFSが使うsubdirectoryはCompose定義の配下に閉じ込める。applicationはこのpathをDBへ保存せず、S3 API経由のbucket/object keyだけを扱う。
+
+### `OZ_POSTGRES_DATA_ROOT` — PostgreSQL
+
+SSD/NVMeと思われるfilesystemのうち、次を満たす既存mountを候補にする。
+
+- `ROTA`、transport、modelと管理者のhardware inventoryからSSD/NVMeと確認できる。
+- PostgreSQL database、index、WAL、vacuum、一時処理、upgrade/restore検証に必要な容量とheadroomがある。
+- filesystemがdurable writeを提供し、unsafeなwrite cacheやfsync無効化を前提にしない。
+- I/O contentionが大きい別workloadと無断で共用せず、free spaceとlatencyを監視できる。
+- backup先とは別failure domainである。SSDに置くこと自体はbackupにならない。
+
+```dotenv
+OZ_POSTGRES_DATA_ROOT=<administrator-confirmed-existing-ssd-or-nvme-mount>/oz/postgres-data
+```
+
+running PostgreSQL data directoryを通常のfile copyだけでbackupしない。backup/restoreは [PostgreSQL backup and restore](postgresql-backup-restore.md) に従う。
+
+### `OZ_SCRATCH_ROOT` — 一時staging
+
+scratchは成功・失敗後にcleanupされる一時領域であり、object storeへ保存しない。
+
+- 同時ingest数 × `OZ_MAX_DOWNLOAD_BYTES` と運用headroomを満たすfilesystemを選ぶ。
+- disk fullがPostgreSQLを停止させないよう、可能ならPostgreSQL data rootと容量failureを分離する。
+- 原本のaccess tierにかかわらずprivate dataを含み得るため、専用directory、限定owner/mode、backup対象外を基本とする。
+- reboot時cleanupに依存せず、applicationが正常系・異常系でcleanupする。stale fileを消すときは活動中processと区別し、ageだけで無断削除しない。
+
+```dotenv
+OZ_SCRATCH_ROOT=<administrator-confirmed-scratch-mount>/oz/scratch
+```
+
+## 配置決定前の確認記録
+
+production設定を作る前に、管理者は少なくとも次をgit管理外の運用記録へ残す。
+
+- device、model、size、UUID、filesystem、mount point
+- 選択時のfree spaceと既存用途
+- object/PostgreSQL/scratch directoryのownerとmode
+- SMART/OS health確認日時と確認者
+- backup先のdevice/providerとfailure domain
+- capacity alert閾値、RPO/RTO、restore drill責任者
+
+## Single-HDD risk
+
+14TB HDDが1台だけなら、SeaweedFSが正常稼働していてもdisk故障、controller故障、host障害、誤操作、盗難、災害で全rawを失うsingle point of failureである。同じHDD内の別directory、同じhost内の別container、RAIDでない単一volume上のcopyはbackupではない。
+
+production ingestを開始する前に、少なくとも別physical diskまたはoff-host S3-compatible destinationへのcopyと、[backup policy](backup-policy.md) のrestore検証を用意する。冗長化とbackupは別物であり、将来volume serverを増やしてもoff-host backupを省略しない。

@@ -1,0 +1,129 @@
+# OZ Kernel v0.1
+
+OZ is intended to become a traceable public-decision information foundation. Phase 0 implements only its kernel: preserve exact source bytes, address them by SHA-256, and record where and when each byte sequence was acquired. PostgreSQL is the provenance system of record; raw bytes are reachable only through an S3-compatible boundary.
+
+## Phase 0 boundary
+
+Included:
+
+- one local file or one HTTP(S) URL per acquisition
+- bounded scratch-first streaming, SHA-256, measured size, and basic media sniffing
+- create-only `sha256/aa/bb/<digest>` objects
+- public versus non-public raw-bucket separation
+- blobs with multiple artifacts, locators, runs, and observations
+- verify and non-overwriting export
+
+Not included: crawling, document identity/version models, OCR, conversions, LLMs, embeddings, graph/entity resolution, API/MCP servers, web UI, legacy import, NDL data, authentication, or bulk backfill. A SHA-256 equality means byte equality only.
+
+## Prerequisites
+
+- Docker Engine with Docker Compose v2
+- [uv](https://docs.astral.sh/uv/)
+- enough free space in the three configured data/scratch roots
+
+The Compose ports are loopback-only by default. Do not change them to `0.0.0.0` without a reviewed firewall, TLS, and authentication design.
+
+## Local start
+
+Create a private deployment file and replace the development-only credentials before any non-local deployment:
+
+```bash
+cp .env.example .env
+chmod 600 .env
+mkdir -p .local/postgres-data .local/object-data/seaweed/{master,volume,filer} .local/scratch
+chmod 700 .local/scratch
+uv sync --frozen
+docker compose up -d --wait --wait-timeout 180
+docker compose ps
+```
+
+Apply the explicit migration, initialize all four buckets, and run diagnostics:
+
+```bash
+uv run alembic upgrade head
+uv run oz storage init
+uv run oz storage init
+uv run oz doctor
+```
+
+The second initialization is intentional and should report that the buckets already exist without changing them. Tables are never auto-created by application startup.
+
+## Ingest, verify, and export
+
+Local files do not have their absolute paths persisted. Without `--source-uri`, OZ creates an opaque per-run locator and records only the basename as observation metadata. An explicit source URI must have an environment-independent scheme such as `urn:` or `https:`; local/relative paths and credential-bearing URIs are rejected.
+
+```bash
+printf 'OZ sample\n' > /tmp/oz-sample.txt
+uv run oz ingest file /tmp/oz-sample.txt --access-tier public --media-type text/plain
+uv run oz ingest file /tmp/oz-sample.txt --access-tier public --source-uri urn:example:oz-sample
+uv run oz blob verify <64-character-sha256>
+uv run oz blob export <64-character-sha256> ./oz-sample.exported.txt
+sha256sum /tmp/oz-sample.txt ./oz-sample.exported.txt
+```
+
+On macOS, use `shasum -a 256` in place of GNU `sha256sum`.
+
+Export always refuses to overwrite an existing destination. There is no normal raw-object delete or overwrite command.
+
+Fetch one URL (redirects are followed and recorded; no links are crawled):
+
+```bash
+uv run oz ingest url https://example.invalid/one-file.pdf --access-tier public
+```
+
+Use a real permitted URL in operations. Automated tests use only an in-process local HTTP server and do not depend on a public site.
+
+## Service endpoints
+
+From the host, the application defaults are:
+
+- PostgreSQL: `127.0.0.1:5432`
+- S3 API: `http://127.0.0.1:8333`
+
+Inside the Compose network, service clients would use `postgres:5432` and `http://seaweed-s3:8333`. SeaweedFS master, volume, and filer ports are intentionally not published to the host. Application code must never read SeaweedFS bind-mount directories directly.
+
+## Shutdown and persistence
+
+For routine shutdown:
+
+```bash
+docker compose stop
+```
+
+`docker compose down` removes containers and the private network but leaves the configured bind-mounted directories in place. Nevertheless, validate with `docker compose config --quiet` and review the three `OZ_*_ROOT` values directly in the private `.env` before any lifecycle or cleanup command. Do not print or share full `docker compose config` output: it contains expanded credentials. Never remove `.local/postgres-data` or `.local/object-data` to “reset” a system containing originals. One disk, even a 14 TB disk, is not a backup.
+
+## Quality gate
+
+Run the fast, service-independent gate:
+
+```bash
+./scripts/check.sh
+```
+
+With a disposable local Compose stack already running, the complete gate (including the guarded service restart/persistence test) is one command:
+
+```bash
+OZ_RUN_INTEGRATION=1 \
+OZ_RUN_COMPOSE_PERSISTENCE=1 \
+OZ_INTEGRATION_COMPOSE_SAFE=1 \
+./scripts/check.sh
+```
+
+The persistence test refuses roots outside the repository's `.local/` tree (or CI's temporary directory) and restarts the Compose services without deleting bind-mounted data. The complete gate checks formatting, lint, strict types, unit tests, and service-backed integration tests. CI starts fresh PostgreSQL and SeaweedFS services and does not contact public websites.
+
+## `db4dd` placement
+
+Do not assume mountpoints. First run the read-only inventory in [storage layout operations](docs/operations/db4dd-storage-layout.md). After an administrator confirms filesystems and backup targets:
+
+- point `OZ_OBJECT_DATA_ROOT` to a dedicated directory on the large HDD filesystem;
+- point `OZ_POSTGRES_DATA_ROOT` to a durable SSD/NVMe filesystem with monitored free space;
+- point `OZ_SCRATCH_ROOT` to a capacity-limited local scratch filesystem;
+- keep `.env` outside Git and readable only by the service account.
+
+Compose bind mounts make those choices environment-only. No database row contains a mountpoint or local absolute source path.
+
+## Cloud migration boundary
+
+The Python application calls only `put_blob`, `get_blob`, `head_blob`, and `verify_blob` through the S3 implementation, and stores bucket/key rather than SeaweedFS paths. Migration to Amazon S3, Cloudflare R2, Backblaze B2, or another candidate uses the same application code when the destination passes OZ's create-only S3 contract; it then consists of copying/verifying objects, changing S3 environment settings, and reconciling bucket metadata as a controlled operation. Provider branding alone is not proof of that contract—Backblaze B2 currently requires explicit staging validation because its official Put Object reference does not document `If-None-Match`. See [cloud migration operations](docs/operations/s3-cloud-migration.md).
+
+Architecture decisions and failure/recovery behavior are documented under [`docs/adr`](docs/adr) and [`docs/operations`](docs/operations).
