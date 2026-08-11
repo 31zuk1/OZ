@@ -1,0 +1,136 @@
+name: oz-kernel
+
+x-seaweed-image: &seaweed-image >-
+  chrislusf/seaweedfs:4.41_large_disk@sha256:bcaeffe9d6b7293228ca3e53b833c73f30f7f0a5b2181383c47dc97666f61dfd
+x-seaweed-security: &seaweed-security
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
+  networks:
+    - oz-internal
+
+services:
+  postgres:
+    image: postgres:17.10-bookworm
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-oz}
+      POSTGRES_USER: ${POSTGRES_USER:-oz}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env and set POSTGRES_PASSWORD}
+    ports:
+      - "${OZ_POSTGRES_BIND_HOST:-127.0.0.1}:5432:5432"
+    volumes:
+      - type: bind
+        source: ${OZ_POSTGRES_DATA_ROOT:-./.local/postgres-data}
+        target: /var/lib/postgresql/data
+    shm_size: 256mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks:
+      - oz-internal
+
+  seaweed-master:
+    <<: *seaweed-security
+    image: *seaweed-image
+    command:
+      - master
+      - -ip=seaweed-master
+      - -ip.bind=0.0.0.0
+      - -mdir=/data
+      - -volumeSizeLimitMB=${OZ_SEAWEED_VOLUME_SIZE_LIMIT_MB:-1024}
+    volumes:
+      - type: bind
+        source: ${OZ_OBJECT_DATA_ROOT:-./.local/object-data}/seaweed/master
+        target: /data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9333/cluster/status"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  seaweed-volume:
+    <<: *seaweed-security
+    image: *seaweed-image
+    command:
+      - volume
+      - -ip=seaweed-volume
+      - -ip.bind=0.0.0.0
+      - -master=seaweed-master:9333
+      - -port=8080
+      - -dir=/data
+      - -max=0
+    volumes:
+      - type: bind
+        source: ${OZ_OBJECT_DATA_ROOT:-./.local/object-data}/seaweed/volume
+        target: /data
+    depends_on:
+      seaweed-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    stop_grace_period: 30s
+
+  seaweed-filer:
+    <<: *seaweed-security
+    image: *seaweed-image
+    command:
+      - filer
+      - -ip=seaweed-filer
+      - -ip.bind=0.0.0.0
+      - -master=seaweed-master:9333
+      - -defaultStoreDir=/data
+      - -defaultReplicaPlacement=000
+    volumes:
+      - type: bind
+        source: ${OZ_OBJECT_DATA_ROOT:-./.local/object-data}/seaweed/filer
+        target: /data
+    depends_on:
+      seaweed-master:
+        condition: service_healthy
+      seaweed-volume:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8888/"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  seaweed-s3:
+    <<: *seaweed-security
+    image: *seaweed-image
+    command:
+      - s3
+      - -filer=seaweed-filer:8888
+      - -ip.bind=0.0.0.0
+      - -port=8333
+      - -port.iceberg=0
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?copy .env.example to .env and set S3_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?copy .env.example to .env and set S3_SECRET_ACCESS_KEY}
+    ports:
+      - "${OZ_S3_BIND_HOST:-127.0.0.1}:8333:8333"
+    depends_on:
+      seaweed-filer:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8333/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+networks:
+  oz-internal:
+    driver: bridge
