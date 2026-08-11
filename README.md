@@ -10,7 +10,7 @@ Included:
 - bounded scratch-first streaming, SHA-256, measured size, and basic media sniffing
 - create-only `sha256/aa/bb/<digest>` objects
 - public versus non-public raw-bucket separation
-- blobs with multiple artifacts, locators, runs, and observations
+- byte-only blobs with multiple storage backends/locations, artifacts, locators, runs, and observations
 - verify and non-overwriting export
 
 Not included: crawling, document identity/version models, OCR, conversions, LLMs, embeddings, graph/entity resolution, API/MCP servers, web UI, legacy import, NDL data, authentication, or bulk backfill. A SHA-256 equality means byte equality only.
@@ -46,7 +46,9 @@ uv run oz storage init
 uv run oz doctor
 ```
 
-The second initialization is intentional and should report that the buckets already exist without changing them. Tables are never auto-created by application startup.
+`oz storage init` alone loads the administrator credential: it creates buckets and provisions the local SeaweedFS application identity/policy. All other commands use only the separate application credential, which cannot delete raw objects or change bucket/IAM policy. The second initialization is intentional and should report that the buckets already exist without changing them. Tables are never auto-created by application startup.
+
+SeaweedFS 4.41 requires a caller-supplied application access-key ID to contain only 4–128 ASCII alphanumeric characters; the secret must contain 8–128 characters. Cloud providers may impose additional credential rules. Never reuse the admin key as the application key.
 
 ## Ingest, verify, and export
 
@@ -55,7 +57,7 @@ Local files do not have their absolute paths persisted. Without `--source-uri`, 
 ```bash
 printf 'OZ sample\n' > /tmp/oz-sample.txt
 uv run oz ingest file /tmp/oz-sample.txt --access-tier public --media-type text/plain
-uv run oz ingest file /tmp/oz-sample.txt --access-tier public --source-uri urn:example:oz-sample
+uv run oz ingest file /tmp/oz-sample.txt --access-tier restricted --source-uri urn:example:restricted-delivery
 uv run oz blob verify <64-character-sha256>
 uv run oz blob export <64-character-sha256> ./oz-sample.exported.txt
 sha256sum /tmp/oz-sample.txt ./oz-sample.exported.txt
@@ -65,13 +67,15 @@ On macOS, use `shasum -a 256` in place of GNU `sha256sum`.
 
 Export always refuses to overwrite an existing destination. There is no normal raw-object delete or overwrite command.
 
-Fetch one URL (redirects are followed and recorded; no links are crawled):
+The two sample ingests intentionally have the same SHA-256 but different access tiers. OZ keeps one `blobs` row and records separate public/restricted artifacts, observations, and `blob_locations`; each bucket contains its own content-addressed copy. A public source never causes a restricted source locator or observation to become public.
+
+Fetch one URL (redirects are validated hop-by-hop and recorded; no links are crawled):
 
 ```bash
 uv run oz ingest url https://example.invalid/one-file.pdf --access-tier public
 ```
 
-Use a real permitted URL in operations. Automated tests use only an in-process local HTTP server and do not depend on a public site.
+Use a real permitted public-network URL in operations. URL ingest rejects userinfo and every DNS answer that is loopback, private, link-local, multicast, unspecified, reserved, or otherwise non-global, including IPv4-mapped IPv6; redirect destinations receive the same check. Automated tests use only an in-process local HTTP server, enabled by an explicit test-only setting, and do not depend on a public site.
 
 ## Service endpoints
 
@@ -100,16 +104,17 @@ Run the fast, service-independent gate:
 ./scripts/check.sh
 ```
 
-With a disposable local Compose stack already running, the complete gate (including the guarded service restart/persistence test) is one command:
+With a disposable local Compose stack already running, the complete gate (including guarded container-recreation persistence tests) is one command:
 
 ```bash
 OZ_RUN_INTEGRATION=1 \
 OZ_RUN_COMPOSE_PERSISTENCE=1 \
 OZ_INTEGRATION_COMPOSE_SAFE=1 \
+OZ_HTTP_ALLOW_PRIVATE_NETWORKS_FOR_TESTS=true \
 ./scripts/check.sh
 ```
 
-The persistence test refuses roots outside the repository's `.local/` tree (or CI's temporary directory) and restarts the Compose services without deleting bind-mounted data. The complete gate checks formatting, lint, strict types, unit tests, and service-backed integration tests. CI starts fresh PostgreSQL and SeaweedFS services and does not contact public websites.
+The `OZ_HTTP_ALLOW_PRIVATE_NETWORKS_FOR_TESTS` escape hatch is required only because the generated HTTP fixture binds to loopback; leave it false for normal ingestion and production. The persistence test refuses roots outside the repository's `.local/` tree (or CI's temporary directory), runs `docker compose down` followed by `up --wait`, then runs `up --force-recreate`, and verifies that every container ID changed while PostgreSQL rows, SeaweedFS objects/metadata, buckets, IAM policy, verify, and export still work. It never uses `down -v`. The complete gate checks formatting, lint, strict types, unit tests, and service-backed integration tests. CI starts fresh PostgreSQL and SeaweedFS services and does not contact public websites.
 
 ## `db4dd` placement
 
@@ -124,6 +129,6 @@ Compose bind mounts make those choices environment-only. No database row contain
 
 ## Cloud migration boundary
 
-The Python application calls only `put_blob`, `get_blob`, `head_blob`, and `verify_blob` through the S3 implementation, and stores bucket/key rather than SeaweedFS paths. Migration to Amazon S3, Cloudflare R2, Backblaze B2, or another candidate uses the same application code when the destination passes OZ's create-only S3 contract; it then consists of copying/verifying objects, changing S3 environment settings, and reconciling bucket metadata as a controlled operation. Provider branding alone is not proof of that contract—Backblaze B2 currently requires explicit staging validation because its official Put Object reference does not document `If-None-Match`. See [cloud migration operations](docs/operations/s3-cloud-migration.md).
+The Python application calls only `put_blob`, `get_blob`, `head_blob`, and `verify_blob` through the S3 implementation, and stores logical backend/bucket/key rather than SeaweedFS paths. A blob may have simultaneous SeaweedFS, cloud, public, restricted, and backup locations with copy-specific verification state. Migration to Amazon S3, Cloudflare R2, Backblaze B2, or another candidate uses the same application code when the destination passes OZ's create-only and least-privilege S3 contract; it consists of copying/verifying objects, adding backend/location records, then changing environment settings without replacing the source locations. Provider branding alone is not proof of that contract—Backblaze B2 currently requires explicit staging validation because its official Put Object reference does not document `If-None-Match`. See [cloud migration operations](docs/operations/s3-cloud-migration.md).
 
 Architecture decisions and failure/recovery behavior are documented under [`docs/adr`](docs/adr) and [`docs/operations`](docs/operations).

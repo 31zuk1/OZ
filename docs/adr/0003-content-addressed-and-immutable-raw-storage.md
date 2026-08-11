@@ -24,7 +24,7 @@ sha256/<digest[0:2]>/<digest[2:4]>/<64-character lowercase digest>
 - upload後にもHEADでsizeとmetadataを検査する。後日の `verify_blob` はS3 APIから全bytesを読み、SHA-256とsizeを再計算する。
 - ETagはmultipart uploadやprovider実装でMD5/SHA-256ではないため、bytes identityの根拠にしない。
 - rawを削除・上書きするmethodを通常のstorage interface、CLI、APIに実装しない。exportは既存destinationをdefaultで上書きしない。
-- DBの `blobs.sha256` はuniqueとし、同じbytesの複数取得はblobを増やさず、source locatorとobservationを増やす。
+- DBの `blobs.sha256` はuniqueとし、同じbytesの複数取得はblobを増やさず、source locatorとobservationを増やす。保存copyは `blob_locations` に分離し、同じSHAをaccess tier別bucketや複数backendへ意図的に複製できる。
 - SHA-256一致はbyte identityだけを意味する。文書同一性、意味、正当性、版、真正性を自動的に確定しない。
 
 Phase 0の不変性はapplication interfaceと運用規則で保証する。storage administratorのcredentialやfilesystem administratorまで完全に書込不能にするcompliance WORMはPhase 0の保証範囲外であり、credential分離、off-host backup、providerのobject lock等は運用環境で追加評価する。
@@ -33,7 +33,7 @@ Phase 0の不変性はapplication interfaceと運用規則で保証する。stor
 
 ### Positive
 
-- 同じbytesは同じbucket/keyに収束し、source名に依存せずdeduplicateできる。
+- 同じbytesは同じbackend/bucket/keyに収束し、source名に依存せずdeduplicateできる。異なるaccess tierまたはbackendへのcopyはsecurity/移行上必要な別locationとして追跡する。
 - provenance rowと保存bytesの対応を再計算で監査できる。
 - upload後にsourceが消えても、hashを指定してexport/verifyできる。
 

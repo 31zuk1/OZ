@@ -17,7 +17,7 @@ applicationと原本保存先の境界をS3互換APIに固定し、Python実装�
 - applicationは `put_blob`、`get_blob`、`head_blob`、`verify_blob` の狭い内部interfaceだけを利用する。
 - SeaweedFSのvolume directoryやfiler内部pathをapplicationから直接 `open()` しない。運用backup以外の通常accessもS3 APIを通す。
 - endpoint URL、region、path-style設定、credential、bucket名は環境変数とし、DBに保存しない。
-- ComposeはSeaweedFSの必要serviceを具体的versionでpinし、data rootをbind mountしてrestart後も保持する。version選定の詳細は [ADR-0008](0008-pinned-container-versions.md) で扱う。
+- ComposeはSeaweedFSの必要serviceを具体的versionでpinし、data rootをbind mountしてcontainerのdown/upとforced recreation後も保持する。version選定の詳細は [ADR-0008](0008-pinned-container-versions.md) で扱う。
 - host公開portは原則loopbackだけにbindし、anonymous writeを許可しない。bucket名の `public` はデータ区分であり、anonymous ACLではない。
 - Phase 0はsingle-node構成を採るが、SeaweedFS service境界とdata rootを分け、将来volume serverを追加できる余地を残す。追加nodeやHA自体はPhase 0で実装しない。
 - backend固有機能をcoreの正しさに使わない。ETag、version ID、provider固有retention等は補助metadataであり、bytesの同一性はOZが計算したSHA-256とsizeで検証する。

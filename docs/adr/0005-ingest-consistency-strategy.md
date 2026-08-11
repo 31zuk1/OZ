@@ -18,12 +18,14 @@
 2. source locatorを保守的に作成または再利用する。URL原文は保持するが、file入力のlocal absolute pathは保存しない。
 3. sourceをOZ専用scratch rootの一時fileへbounded streamingし、同時にSHA-256とsizeを計算する。URLではtimeout、redirect上限、最大bytesを強制し、status、headers、redirect chainを収集する。
 4. completeなstagingだけをmedia type検査へ進める。partial fileをobject storeへ送らない。
-5. access tierと既存blob placementを検査し、content-addressed keyをHEADする。既存ならsize/digest metadataを検証してuploadを省略し、未存在ならcreate-if-absentでuploadして再HEADする。
-6. 1つのPostgreSQL transactionでblobをupsertし、artifactと成功observationを作り、runを `succeeded` にする。SHA-256 unique constraintのraceではwinnerのblobを読み直して整合性を比較する。各取得runのobservationは別eventとして残す。
+5. access tierから対象bucketを選び、content-addressed keyをHEADする。既存ならsize/digest metadataを検証してuploadを省略し、未存在ならcreate-if-absentでuploadして再HEADする。同じSHAが別tier/backendにあっても、その対象へ必要なcopyを作る。
+6. 1つのPostgreSQL transactionでblob、storage backend、blob locationをupsertし、artifactと成功observationをそのlocationへ結び、runを `succeeded` にする。SHA-256 unique constraintのraceではwinnerのblobを読み直して整合性を比較する。各取得runのobservationは別eventとして残す。
 7. どの段階で失敗してもrunを `failed` として完了し、利用可能なlocator/HTTP観測情報とsanitiseしたerrorを記録する。完全なblobが得られなかった失敗observationではartifact参照を持たないことを許容する。成功observationではartifactを必須とする。
 8. `finally` 相当でscratch fileをcleanupする。cleanup自体の失敗はログとdoctor対象にし、元のingest errorを隠さない。
 
 URLの `Content-Length` は事前拒否の補助に使うが信用せず、実際にstreamしたbyte数で上限を強制する。`Content-Type` もprovenanceとして保持できるが盲信せず、最低限のbyte inspectionとoperator指定を優先順位付きで扱う。
+
+SSRF境界として、初回および手動redirectの各request前にhostnameのA/AAAAをすべて解決し、1件でもnon-global addressがあれば拒否する。通常HTTP clientはenvironment proxyを無効にし、transportが公開する接続peerを事前DNS集合と照合する。TLS SNI/certificateを壊すURLのIP置換は行わないためDNS preflightと実接続の間のraceは完全には消えず、peer照合はrequest後の検出である。このresidual riskは受容し、loopback取得を許す設定はgenerated integration fixtureだけに明示適用する。
 
 source URL原文を保持する要件とcredential非保存を両立するため、userinfoまたは既知の署名・token queryを含む入力URLは拒否する。受理した通常queryは削除・並べ替えず原文を保持する。redirectで後から現れた既知credential queryは取得には使用するが、redirect chain、final URL、`Location` response headerでは値をredactする。認証・session系response headerも観測JSONへ保存しない。
 
@@ -34,7 +36,7 @@ source URL原文を保持する要件とcredential非保存を両立するため
 | source read / download / scratch | failed run、任意の失敗observation。raw objectとblob rowはない | source修復後に新runとしてretry。partial scratchをcleanup |
 | S3 upload前/中 | failed run。complete objectを前提とするblob rowはない | HEADで不存在/不一致を確認しretry |
 | S3 upload成功後、DB commit前 | content-addressed unreferenced objectが残り得る | 削除しない。同じbytesのretryがHEADで検証してadopt |
-| DB rowあり、objectが欠落/改変 | DBは正本だがexternal bytesが不整合 | `oz blob verify` がmissing/size/digest mismatchを返す。backupから同一keyへ管理者が復旧 |
+| DB locationあり、objectが欠落/改変 | DBは正本だがexternal copyが不整合 | `oz blob verify` がmissing/size/digest mismatchを返しlocation stateを更新する。backupから同一keyへ管理者が復旧 |
 | 同一bytesの同時ingest | 同一bucket/keyへの競合、SHA unique競合 | conditional create、post-HEAD、unique/upsertで1 blobへ収束。observationはrunごとに保持 |
 | process crash | `running` run、scratch残骸、またはunreferenced object | doctor/運用監査でstale runとscratchを検出。活動中fileと区別できない残骸を自動削除しない |
 
@@ -42,13 +44,13 @@ source URL原文を保持する要件とcredential非保存を両立するため
 
 - 通常のretryは同じdeterministic keyをHEADし、size/digestが一致すれば再uploadせずDB recordを完成させる。
 - 既存objectのmetadata/sizeが期待値と異なる場合は上書きで「修復」せず、hard failureとして管理者へ報告する。
-- `oz blob verify` はDB記録からbucket/keyを引き、S3 APIで再hashする。local volume directoryを直接検査しない。
+- `oz blob verify` はDB記録からactive backendの全locationを引き、copyごとにS3 APIで再hashして検証時刻とstateを更新する。local volume directoryを直接検査しない。
 - Phase 0はorphan objectの自動削除を行わない。object listとDBの全差分監査や承認付きgarbage collectionは別Phaseの設計課題とする。
 - `oz doctor` はservice/migration/bucket/scratch/capacityの健全性を検査し、stale runや参照objectの存在検査を実装できる範囲で報告する。個別bytesの完全検証は `oz blob verify` の責務とする。
 
 ### Idempotency and observations
 
-同じbytesの再投入はstorageとblobについてidempotentだが、取得行為そのものを消してはならない。各実行は別acquisition run/observationとして記録する。`--idempotency-key` を実装する場合も、client retryを同じrunに収束させる用途に限定し、異なる時刻・sourceの実観測を勝手にdeduplicateしない。
+同じbytesの同一backend/bucketへの再投入はstorage locationとblobについてidempotentだが、別tier/backendへの投入は別locationを作る。取得行為そのものは消さず、各実行を別acquisition run/observationとして記録する。`--idempotency-key` を実装する場合も、client retryを同じrunに収束させる用途に限定し、異なる時刻・sourceの実観測を勝手にdeduplicateしない。
 
 ## Consequences
 

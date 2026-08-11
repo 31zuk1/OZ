@@ -7,6 +7,8 @@ Phase 0で少なくとも次をsecretとして扱う。
 - `DATABASE_URL` に含まれるpassword
 - `S3_ACCESS_KEY_ID`（識別子だがcredential情報として保護する）
 - `S3_SECRET_ACCESS_KEY`
+- `S3_ADMIN_ACCESS_KEY_ID`
+- `S3_ADMIN_SECRET_ACCESS_KEY`
 - backup destination credential、encryption key、provider token
 
 endpoint、region、bucket名、local data rootは通常secretではないが、内部host構成やmount情報として公開範囲を限定する。DBにendpoint、credential、local absolute pathを保存しない。
@@ -36,14 +38,14 @@ URL locatorは取得元の原文を保持するため、userinfoまたは既知�
 
 ## Least privilege
 
-- bucket作成に必要なbootstrap権限と、通常runtimeの権限を可能な限り分ける。
-- runtimeは設定bucketへの必要なHead/List/Get/Putだけに限定し、rawのDelete権限を付けない。
+- bucket/IAM初期化用admin credentialと通常runtime用application credentialを必ず分ける。`oz storage init` だけがadmin値を読み、doctor、ingest、verify、exportはapplication値だけを読む。
+- runtimeは設定bucketへの必要なHead/List/Get/Putだけに限定し、rawのDelete、bucket削除、policy/ACL変更権限を付けない。local SeaweedFSでもapplication credentialのDeleteObject拒否をintegration testする。
 - S3のPut権限は既存key更新も許し得るため、applicationのcreate-if-absent検査に加え、providerが対応するversioning、object lock、policy条件をdefence-in-depthとして評価する。
 - PostgreSQL application roleをsuperuserにせず、migration用権限とruntime DML権限を分離する。本番で同一roleを使う必要がある場合は理由と期限を記録する。
 - restricted rawのcredentialをpublic deliveryやCIと共有しない。
 - human accountとservice accountを分離し、退職・role変更時に個別revokeできるようにする。
 
-SeaweedFS local single-nodeの初期構成が1組の広いcredentialを必要とする場合でも、それをcloud移行後の恒久policyとして踏襲しない。anonymous writeを有効にしない。
+SeaweedFS local single-nodeではadmin identityをS3 gatewayへ注入し、`oz storage init` が別application identityとmanaged policyを作る。application secretをSeaweedFS containerへ渡さず、anonymous writeを有効にしない。SeaweedFS 4.41のIAMはconditional headerをpolicy conditionに使えないため、create-onlyはapplicationのconditional Putで、削除・policy mutation拒否はIAMで強制する。
 
 ## Rotation
 

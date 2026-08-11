@@ -68,5 +68,5 @@ test DBの削除はrestore証跡を保存し、対象名を再確認し、管理
 ## Limitations
 
 - logical dumpだけでは、最後のdump以降のDB変更を復元できない。必要RPOが短ければWAL archive/PITRを別途実装する。
-- DB dumpが成功してもobject backupが不足すれば、blob rowがmissing objectを指す。backup cycleを一組として扱う。
+- DB dumpが成功してもobject backupが不足すれば、blob locationがmissing objectを指す。backendごとのlocation manifestとbackup cycleを一組として扱う。
 - database restoreだけではS3 credential、bucket policy、endpoint TLS、host mountを復元しない。secrets/configuration runbookも必要である。
