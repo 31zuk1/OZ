@@ -16,7 +16,7 @@ import pytest
 from oz.config import Settings
 from oz.domain import AccessTier
 from oz.ingest.file_source import StagedBlob
-from oz.ingest.service import AccessTierStorageConflict, IngestService
+from oz.ingest.service import IngestService
 from oz.storage.base import (
     BlobIntegrityError,
     BlobNotFoundError,
@@ -31,15 +31,25 @@ from oz.storage.base import (
 class FakeBlob:
     sha256: str
     size_bytes: int
-    media_type: str | None
+    detected_media_type: str | None
+
+
+@dataclass(slots=True)
+class FakeLocation:
+    id: UUID
+    blob_sha256: str
     bucket: str
     object_key: str
     storage_etag: str | None
+    storage_classification: str
+    state: str = "available"
 
 
 @dataclass(frozen=True, slots=True)
 class FakeSuccessRecord:
     run_id: UUID
+    storage_backend_id: UUID
+    blob_location_id: UUID
     artifact_id: UUID
     source_locator_id: UUID
     observation_id: UUID
@@ -51,13 +61,15 @@ class FakeRepository:
     def __init__(self) -> None:
         self._next_id = 0
         self.blobs: dict[str, FakeBlob] = {}
+        self.backends: dict[str, UUID] = {}
+        self.locations: dict[tuple[str, str, str], FakeLocation] = {}
         self.artifacts: dict[tuple[str, object, object], UUID] = {}
         self.locators: dict[tuple[object, str], UUID] = {}
         self.run_calls: list[dict[str, Any]] = []
         self.success_calls: list[dict[str, Any]] = []
         self.failure_calls: list[dict[str, Any]] = []
         self.failed_runs: list[tuple[UUID, str]] = []
-        self.verified: list[str] = []
+        self.verified: list[UUID] = []
         self.record_success_error: BaseException | None = None
 
     def _uuid(self) -> UUID:
@@ -81,17 +93,33 @@ class FakeRepository:
             self.blobs[digest] = FakeBlob(
                 sha256=digest,
                 size_bytes=facts["size_bytes"],
-                media_type=facts["media_type"],
+                detected_media_type=facts["media_type"],
+            )
+        backend_id = self.backends.setdefault(facts["storage_backend_name"], self._uuid())
+        location_key = (
+            facts["storage_backend_name"],
+            facts["bucket"],
+            facts["object_key"],
+        )
+        location = self.locations.get(location_key)
+        if location is None:
+            location = FakeLocation(
+                id=self._uuid(),
+                blob_sha256=digest,
                 bucket=facts["bucket"],
                 object_key=facts["object_key"],
                 storage_etag=facts["storage_etag"],
+                storage_classification=facts["storage_classification"],
             )
+            self.locations[location_key] = location
         artifact_key = (digest, facts["artifact_role"], facts["access_tier"])
         locator_key = (facts["locator_kind"], facts["locator_uri"])
         artifact_id = self.artifacts.setdefault(artifact_key, self._uuid())
         locator_id = self.locators.setdefault(locator_key, self._uuid())
         return FakeSuccessRecord(
             run_id=facts["run_id"],
+            storage_backend_id=backend_id,
+            blob_location_id=location.id,
             artifact_id=artifact_id,
             source_locator_id=locator_id,
             observation_id=self._uuid(),
@@ -103,8 +131,31 @@ class FakeRepository:
     def fail_run(self, run_id: UUID, error: str) -> None:
         self.failed_runs.append((run_id, error))
 
-    def mark_blob_verified(self, sha256: str) -> None:
-        self.verified.append(sha256)
+    def list_blob_locations(
+        self,
+        *,
+        sha256: str | None = None,
+        storage_backend_name: str | None = None,
+    ) -> list[FakeLocation]:
+        return [
+            location
+            for (backend_name, _bucket, _key), location in self.locations.items()
+            if (sha256 is None or location.blob_sha256 == sha256)
+            and (storage_backend_name is None or backend_name == storage_backend_name)
+        ]
+
+    def mark_blob_location_verified(self, location_id: UUID) -> None:
+        self.verified.append(location_id)
+        for location in self.locations.values():
+            if location.id == location_id:
+                location.state = "available"
+
+    def mark_blob_location_state(self, location_id: UUID, *, state: str) -> None:
+        for location in self.locations.values():
+            if location.id == location_id:
+                location.state = state
+                return
+        raise KeyError(location_id)
 
 
 class FakeStorage:
@@ -283,58 +334,64 @@ def test_url_with_credential_query_is_rejected_before_run_or_observation(
     assert_scratch_empty(settings)
 
 
-def test_nonpublic_reingest_refuses_blob_already_recorded_in_public_bucket(
+def test_same_blob_can_have_public_and_restricted_locations_and_artifacts(
     tmp_path: Path,
 ) -> None:
     service, repository, storage, settings = make_service(tmp_path)
     source = tmp_path / "fixture.bin"
     source.write_bytes(b"sensitive after public")
-    service.ingest_file(
+    public = service.ingest_file(
         source,
         source_uri="urn:unit:public-observation",
         access_tier=AccessTier.PUBLIC,
         media_type=None,
     )
 
-    with pytest.raises(AccessTierStorageConflict, match="non-public"):
-        service.ingest_file(
-            source,
-            source_uri="urn:unit:restricted-observation",
-            access_tier=AccessTier.RESTRICTED,
-            media_type=None,
-        )
+    restricted = service.ingest_file(
+        source,
+        source_uri="urn:unit:restricted-observation",
+        access_tier=AccessTier.RESTRICTED,
+        media_type=None,
+    )
 
-    assert storage.upload_count == 1
-    assert len(storage.put_calls) == 1
-    assert len(repository.success_calls) == 1
-    assert len(repository.failure_calls) == 1
-    assert "AccessTierStorageConflict" not in repository.failure_calls[0]["error_message"]
+    assert public.sha256 == restricted.sha256
+    assert public.bucket == settings.s3_bucket_public_raw
+    assert restricted.bucket == settings.s3_bucket_restricted_raw
+    assert public.blob_location_id != restricted.blob_location_id
+    assert public.artifact_id != restricted.artifact_id
+    assert storage.upload_count == 2
+    assert len(storage.put_calls) == 2
+    assert len(repository.blobs) == 1
+    assert len(repository.locations) == 2
+    assert len(repository.success_calls) == 2
+    assert repository.failure_calls == []
     assert_scratch_empty(settings)
 
 
-def test_reingest_refuses_blob_in_unconfigured_raw_bucket(tmp_path: Path) -> None:
+def test_restricted_then_public_also_creates_two_classified_copies(tmp_path: Path) -> None:
     service, repository, storage, settings = make_service(tmp_path)
     source = tmp_path / "fixture.bin"
-    source.write_bytes(b"bytes with stale bucket metadata")
+    source.write_bytes(b"same bytes from private and public sources")
     first = service.ingest_file(
         source,
-        source_uri="urn:unit:configured-bucket",
+        source_uri="urn:unit:restricted-first",
+        access_tier=AccessTier.NDA,
+        media_type=None,
+    )
+    second = service.ingest_file(
+        source,
+        source_uri="urn:unit:public-second",
         access_tier=AccessTier.PUBLIC,
         media_type=None,
     )
-    repository.blobs[first.sha256].bucket = "old-provider-public-raw"
 
-    with pytest.raises(BlobIntegrityError, match="configured raw buckets"):
-        service.ingest_file(
-            source,
-            source_uri="urn:unit:stale-bucket",
-            access_tier=AccessTier.RESTRICTED,
-            media_type=None,
-        )
-
-    assert storage.upload_count == 1
-    assert len(repository.success_calls) == 1
-    assert len(repository.failure_calls) == 1
+    assert first.bucket == settings.s3_bucket_restricted_raw
+    assert second.bucket == settings.s3_bucket_public_raw
+    assert {location.storage_classification for location in repository.locations.values()} == {
+        "nda",
+        "public",
+    }
+    assert storage.upload_count == 2
     assert_scratch_empty(settings)
 
 
@@ -427,11 +484,12 @@ def test_verify_marks_blob_only_after_full_byte_match(tmp_path: Path) -> None:
     verification = service.verify(ingested.sha256.upper())
 
     assert verification.matches is True
-    assert repository.verified == [ingested.sha256]
+    assert repository.verified == [ingested.blob_location_id]
     storage.objects[(ingested.bucket, ingested.object_key)] = b"tampered"
     with pytest.raises(BlobIntegrityError, match="verification failed"):
         service.verify(ingested.sha256)
-    assert repository.verified == [ingested.sha256]
+    assert repository.verified == [ingested.blob_location_id]
+    assert repository.list_blob_locations(sha256=ingested.sha256)[0].state == "corrupt"
 
 
 def test_export_writes_identical_bytes_without_overwrite_and_cleans_scratch(
@@ -455,7 +513,7 @@ def test_export_writes_identical_bytes_without_overwrite_and_cleans_scratch(
     assert exported.size_bytes == len(payload)
     assert exported.destination == destination
     assert destination.read_bytes() == payload
-    assert repository.verified == [ingested.sha256]
+    assert repository.verified == [ingested.blob_location_id]
     assert_scratch_empty(settings)
 
     destination.write_bytes(b"keep existing")

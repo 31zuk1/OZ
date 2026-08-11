@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BeforeValidator, Field, SecretStr, field_validator, model_validator
@@ -38,16 +38,21 @@ class Settings(BaseSettings):
     s3_access_key_id: NonBlank = Field(repr=False)
     s3_secret_access_key: SecretStr
     s3_force_path_style: bool = True
+    s3_iam_provisioning_mode: Literal["external", "seaweedfs"] = "external"
+    s3_application_user: NonBlank = "oz-kernel-application"
     s3_bucket_public_raw: NonBlank = "oz-public-raw"
     s3_bucket_restricted_raw: NonBlank = "oz-restricted-raw"
     s3_bucket_derived: NonBlank = "oz-derived"
     s3_bucket_exports: NonBlank = "oz-exports"
+    oz_storage_backend_name: NonBlank = "local-seaweedfs"
+    oz_storage_backend_type: NonBlank = "s3-compatible"
     oz_object_data_root: Path = Path(".local/object-data")
     oz_postgres_data_root: Path = Path(".local/postgres-data")
     oz_scratch_root: Path = Path(".local/scratch")
     oz_max_download_bytes: int = Field(default=2_147_483_648, ge=1, le=5_000_000_000)
     oz_http_timeout_seconds: float = Field(default=60.0, gt=0, le=600)
     oz_user_agent: NonBlank = "OZ-Kernel/0.1"
+    oz_http_allow_private_networks_for_tests: bool = False
     oz_postgres_bind_host: str = "127.0.0.1"
     oz_s3_bind_host: str = "127.0.0.1"
 
@@ -128,3 +133,29 @@ class Settings(BaseSettings):
 
     def resolved_scratch_root(self) -> Path:
         return self.oz_scratch_root.expanduser().resolve()
+
+
+class S3AdminSettings(BaseSettings):
+    """Privileged S3 credentials loaded only by ``oz storage init``.
+
+    Normal ingest, retrieval, verification, and diagnostics construct only
+    :class:`Settings`, so they never require or select these credentials.
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    s3_admin_access_key_id: NonBlank = Field(repr=False)
+    s3_admin_secret_access_key: SecretStr
+
+    @field_validator("s3_admin_secret_access_key")
+    @classmethod
+    def validate_s3_admin_secret(cls, value: SecretStr) -> SecretStr:
+        secret = value.get_secret_value().strip()
+        if not secret:
+            raise ValueError("S3_ADMIN_SECRET_ACCESS_KEY must not be empty")
+        return SecretStr(secret)

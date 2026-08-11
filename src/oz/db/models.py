@@ -93,32 +93,131 @@ def ensure_utc(value: datetime) -> datetime:
 
 
 class Blob(Base):
-    """One unique byte sequence and its immutable object-storage location."""
+    """One unique byte sequence, independent of every storage copy."""
 
     __tablename__ = "blobs"
     __table_args__ = (
         CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="sha256_lower_hex"),
         CheckConstraint("size_bytes >= 0", name="size_bytes_nonnegative"),
+        CheckConstraint(
+            "detected_media_type IS NULL OR length(detected_media_type) > 0",
+            name="detected_media_type_nonempty",
+        ),
+    )
+
+    sha256: Mapped[str] = mapped_column(String(64), primary_key=True)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    detected_media_type: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        server_default=func.now(),
+    )
+
+    artifacts: Mapped[list[Artifact]] = relationship(back_populates="blob")
+    locations: Mapped[list[BlobLocation]] = relationship(back_populates="blob")
+
+    @validates("created_at")
+    def _validate_created_at(self, _key: str, value: datetime) -> datetime:
+        return ensure_utc(value)
+
+
+class StorageBackend(Base):
+    """A stable logical name for an S3-compatible storage deployment.
+
+    Endpoint URLs and credentials are deliberately absent: they remain runtime
+    configuration and can change without rewriting provenance.
+    """
+
+    __tablename__ = "storage_backends"
+    __table_args__ = (
+        CheckConstraint("length(name) > 0", name="name_nonempty"),
+        CheckConstraint("length(backend_type) > 0", name="backend_type_nonempty"),
+        UniqueConstraint("name", name="uq_storage_backends_name"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    backend_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        server_default=func.now(),
+    )
+
+    locations: Mapped[list[BlobLocation]] = relationship(back_populates="storage_backend")
+
+    @validates("created_at")
+    def _validate_created_at(self, _key: str, value: datetime) -> datetime:
+        return ensure_utc(value)
+
+
+class BlobLocation(Base):
+    """One independently verifiable copy of a blob in an object store."""
+
+    __tablename__ = "blob_locations"
+    __table_args__ = (
         CheckConstraint("length(bucket) > 0", name="bucket_nonempty"),
         CheckConstraint("length(object_key) > 0", name="object_key_nonempty"),
         CheckConstraint(
-            "object_key = 'sha256/' || substring(sha256 from 1 for 2) || '/' || "
-            "substring(sha256 from 3 for 2) || '/' || sha256",
+            "object_key = 'sha256/' || substring(blob_sha256 from 1 for 2) || '/' || "
+            "substring(blob_sha256 from 3 for 2) || '/' || blob_sha256",
             name="content_addressed_object_key",
+        ),
+        CheckConstraint(
+            "storage_classification IN ('public', 'internal', 'restricted', 'nda', 'unknown')",
+            name="storage_classification_known",
+        ),
+        CheckConstraint(
+            "state IN ('available', 'missing', 'corrupt')",
+            name="state_known",
         ),
         CheckConstraint(
             "jsonb_typeof(storage_metadata_json) = 'object'",
             name="storage_metadata_object",
         ),
-        UniqueConstraint("bucket", "object_key", name="uq_blobs_bucket_object_key"),
+        UniqueConstraint(
+            "storage_backend_id",
+            "bucket",
+            "object_key",
+            name="uq_blob_locations_backend_bucket_object_key",
+        ),
+        Index("ix_blob_locations_blob_sha256", "blob_sha256"),
     )
 
-    sha256: Mapped[str] = mapped_column(String(64), primary_key=True)
-    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    media_type: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    blob_sha256: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("blobs.sha256", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    storage_backend_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("storage_backends.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
     bucket: Mapped[str] = mapped_column(String(255), nullable=False)
     object_key: Mapped[str] = mapped_column(String(1024), nullable=False)
     storage_etag: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    storage_classification: Mapped[str] = mapped_column(String(32), nullable=False)
+    state: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="available",
+        server_default=text("'available'"),
+    )
     storage_metadata_json: Mapped[dict[str, Any]] = mapped_column(
         JSONB,
         nullable=False,
@@ -135,7 +234,11 @@ class Blob(Base):
         DateTime(timezone=True), nullable=True
     )
 
-    artifacts: Mapped[list[Artifact]] = relationship(back_populates="blob")
+    blob: Mapped[Blob] = relationship(back_populates="locations")
+    storage_backend: Mapped[StorageBackend] = relationship(back_populates="locations")
+    observations: Mapped[list[AcquisitionObservation]] = relationship(
+        back_populates="blob_location"
+    )
 
     @validates("created_at", "last_verified_at")
     def _validate_timestamps(self, _key: str, value: datetime | None) -> datetime | None:
@@ -297,9 +400,9 @@ class AcquisitionRun(Base):
 class AcquisitionObservation(Base):
     """A source observation made during one acquisition run.
 
-    ``artifact_id`` is nullable so failed HTTP responses and interrupted
-    downloads can retain status, headers, redirects, and an error without
-    claiming that any blob was acquired.
+    Successful observations identify both the logical artifact and the exact
+    storage copy used by that acquisition. Failed observations retain neither,
+    so errors never claim that bytes were durably stored.
     """
 
     __tablename__ = "acquisition_observations"
@@ -321,12 +424,16 @@ class AcquisitionObservation(Base):
             name="source_metadata_object",
         ),
         CheckConstraint(
-            "artifact_id IS NOT NULL OR error_message IS NOT NULL",
-            name="artifact_or_error_present",
+            "(artifact_id IS NOT NULL AND blob_location_id IS NOT NULL "
+            "AND error_message IS NULL) OR "
+            "(artifact_id IS NULL AND blob_location_id IS NULL "
+            "AND error_message IS NOT NULL)",
+            name="result_consistent",
         ),
         Index("ix_acquisition_observations_run_id", "run_id"),
         Index("ix_acquisition_observations_source_locator_id", "source_locator_id"),
         Index("ix_acquisition_observations_artifact_id", "artifact_id"),
+        Index("ix_acquisition_observations_blob_location_id", "blob_location_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -348,6 +455,11 @@ class AcquisitionObservation(Base):
     artifact_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("artifacts.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    blob_location_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("blob_locations.id", ondelete="RESTRICT"),
         nullable=True,
     )
     observed_at: Mapped[datetime] = mapped_column(
@@ -380,6 +492,7 @@ class AcquisitionObservation(Base):
     run: Mapped[AcquisitionRun] = relationship(back_populates="observations")
     source_locator: Mapped[SourceLocator] = relationship(back_populates="observations")
     artifact: Mapped[Artifact | None] = relationship(back_populates="observations")
+    blob_location: Mapped[BlobLocation | None] = relationship(back_populates="observations")
 
     @validates("observed_at")
     def _validate_observed_at(self, _key: str, value: datetime) -> datetime:
@@ -396,7 +509,9 @@ __all__ = [
     "Artifact",
     "Base",
     "Blob",
+    "BlobLocation",
     "SourceLocator",
+    "StorageBackend",
     "ensure_utc",
     "utc_now",
 ]

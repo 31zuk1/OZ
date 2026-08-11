@@ -222,6 +222,10 @@ def _check_capacity(name: str, configured: Path, items: list[DiagnosticItem]) ->
 
 def _check_exposure(settings: Settings, items: list[DiagnosticItem]) -> None:
     warnings: list[str] = []
+    if settings.oz_http_allow_private_networks_for_tests:
+        warnings.append(
+            "test-only private HTTP network access is enabled; disable it outside integration tests"
+        )
     if not _is_loopback(settings.oz_s3_bind_host):
         warnings.append(f"S3 bind host is {settings.oz_s3_bind_host!r}")
     if not _is_loopback(settings.oz_postgres_bind_host):
@@ -252,26 +256,50 @@ def _check_blob_references(
     items: list[DiagnosticItem],
 ) -> None:
     blobs = repository.list_blobs()
-    referenced = {(blob.bucket, blob.object_key) for blob in blobs}
+    blobs_by_sha256 = {blob.sha256: blob for blob in blobs}
+    locations = repository.list_blob_locations(
+        storage_backend_name=settings.oz_storage_backend_name
+    )
+    referenced = {(location.bucket, location.object_key) for location in locations}
     problems: list[str] = []
     configured_raw_buckets = {
         settings.s3_bucket_public_raw,
         settings.s3_bucket_restricted_raw,
     }
-    for blob in blobs:
-        if blob.bucket not in configured_raw_buckets:
-            problems.append(f"unconfigured raw bucket for {blob.sha256}")
-            continue
-        if blob.object_key != content_addressed_key(blob.sha256):
-            problems.append(f"non-content-addressed DB key for {blob.sha256}")
-            continue
-        head = storage.head_blob(blob.bucket, blob.object_key)
-        if head is None:
-            problems.append(f"missing object for {blob.sha256}")
-        elif head.size_bytes != blob.size_bytes:
-            problems.append(f"size mismatch for {blob.sha256}")
+    backend = repository.get_storage_backend(settings.oz_storage_backend_name)
+    if backend is not None and backend.backend_type != settings.oz_storage_backend_type:
+        problems.append(f"configured backend type mismatch for {settings.oz_storage_backend_name}")
+    if blobs and not locations:
+        problems.append("no blob locations exist in the configured storage backend")
 
-    raw_locations: dict[str, set[str]] = {}
+    for location in locations:
+        blob = blobs_by_sha256.get(location.blob_sha256)
+        if blob is None:
+            problems.append(f"location references unknown blob {location.blob_sha256}")
+            continue
+        if location.bucket not in configured_raw_buckets:
+            problems.append(f"unconfigured raw bucket for {location.blob_sha256}")
+            continue
+        if location.object_key != content_addressed_key(location.blob_sha256):
+            problems.append(f"non-content-addressed DB key for {location.blob_sha256}")
+            continue
+        if location.storage_classification == "unknown":
+            problems.append(f"unknown storage classification for {location.blob_sha256}")
+        if (
+            location.bucket == settings.s3_bucket_public_raw
+            and location.storage_classification != "public"
+        ):
+            problems.append(
+                f"non-public classified location in public bucket for {location.blob_sha256}"
+            )
+        if location.state != "available":
+            problems.append(f"location state {location.state!r} for {location.blob_sha256}")
+        head = storage.head_blob(location.bucket, location.object_key)
+        if head is None:
+            problems.append(f"missing object for {location.blob_sha256}")
+        elif head.size_bytes != blob.size_bytes:
+            problems.append(f"size mismatch for {location.blob_sha256}")
+
     orphan_count = 0
     try:
         for bucket in (
@@ -281,21 +309,16 @@ def _check_blob_references(
             for key in storage.iter_blob_keys(bucket):
                 if (bucket, key) not in referenced:
                     orphan_count += 1
-                digest = key.rsplit("/", 1)[-1]
-                raw_locations.setdefault(digest, set()).add(bucket)
     except Exception as exc:
         problems.append(f"object listing failed ({type(exc).__name__})")
-    duplicate_count = sum(1 for buckets in raw_locations.values() if len(buckets) > 1)
-    unsafe_public_artifacts = repository.count_nonpublic_artifacts_in_bucket(
+    unsafe_public_observations = repository.count_nonpublic_observations_in_public_locations(
         settings.s3_bucket_public_raw
     )
     if orphan_count:
         problems.append(f"{orphan_count} unreferenced raw object(s)")
-    if duplicate_count:
-        problems.append(f"{duplicate_count} digest(s) duplicated across raw buckets")
-    if unsafe_public_artifacts:
+    if unsafe_public_observations:
         problems.append(
-            f"{unsafe_public_artifacts} non-public artifact(s) reference public raw objects"
+            f"{unsafe_public_observations} non-public observation(s) reference public raw locations"
         )
 
     if problems:
@@ -307,7 +330,8 @@ def _check_blob_references(
             DiagnosticItem(
                 "blob/object consistency",
                 CheckStatus.OK,
-                f"{len(blobs)} database blob reference(s) present; no raw orphans",
+                f"{len(blobs)} blob(s), {len(locations)} configured-backend location(s); "
+                "no raw orphans",
             )
         )
 

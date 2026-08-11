@@ -13,7 +13,7 @@ from botocore.client import BaseClient
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from oz.config import Settings
+from oz.config import S3AdminSettings, Settings
 from oz.storage.base import (
     BlobIntegrityError,
     BlobNotFoundError,
@@ -36,21 +36,26 @@ class S3BlobStorage:
 
     def __init__(self, settings: Settings, client: BaseClient | None = None) -> None:
         self._settings = settings
-        self._client = client or cast(
-            BaseClient,
-            boto3.client(
-                "s3",
-                endpoint_url=settings.s3_endpoint_url,
-                region_name=settings.s3_region,
-                aws_access_key_id=settings.s3_access_key_id,
-                aws_secret_access_key=settings.s3_secret_access_key.get_secret_value(),
-                config=Config(
-                    signature_version="s3v4",
-                    s3={"addressing_style": "path" if settings.s3_force_path_style else "auto"},
-                    retries={"max_attempts": 4, "mode": "standard"},
-                    connect_timeout=min(settings.oz_http_timeout_seconds, 60),
-                    read_timeout=settings.oz_http_timeout_seconds,
-                ),
+        self._client = client or _build_s3_client(
+            settings,
+            access_key_id=settings.s3_access_key_id,
+            secret_access_key=settings.s3_secret_access_key.get_secret_value(),
+        )
+
+    @classmethod
+    def for_admin(
+        cls,
+        settings: Settings,
+        admin_settings: S3AdminSettings,
+    ) -> S3BlobStorage:
+        """Construct the bucket-administration client used only by storage init."""
+
+        return cls(
+            settings,
+            client=_build_s3_client(
+                settings,
+                access_key_id=admin_settings.s3_admin_access_key_id,
+                secret_access_key=admin_settings.s3_admin_secret_access_key.get_secret_value(),
             ),
         )
 
@@ -213,3 +218,28 @@ def _clean_etag(value: object) -> str | None:
     if value is None:
         return None
     return str(value).strip('"')
+
+
+def _build_s3_client(
+    settings: Settings,
+    *,
+    access_key_id: str,
+    secret_access_key: str,
+) -> BaseClient:
+    return cast(
+        BaseClient,
+        boto3.client(
+            "s3",
+            endpoint_url=settings.s3_endpoint_url,
+            region_name=settings.s3_region,
+            aws_access_key_id=access_key_id,
+            aws_secret_access_key=secret_access_key,
+            config=Config(
+                signature_version="s3v4",
+                s3={"addressing_style": "path" if settings.s3_force_path_style else "auto"},
+                retries={"max_attempts": 4, "mode": "standard"},
+                connect_timeout=min(settings.oz_http_timeout_seconds, 60),
+                read_timeout=settings.oz_http_timeout_seconds,
+            ),
+        ),
+    )

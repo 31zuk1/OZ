@@ -20,7 +20,7 @@ from botocore.client import BaseClient
 from botocore.config import Config as BotoConfig
 from sqlalchemy import Engine
 
-from oz.config import Settings
+from oz.config import S3AdminSettings, Settings
 from oz.db.session import engine_from_settings, normalize_database_url
 from oz.storage.s3 import S3BlobStorage
 
@@ -66,7 +66,19 @@ def integration_settings() -> Settings:
 
 
 @pytest.fixture(scope="session")
-def migrated_stack(integration_settings: Settings) -> Settings:
+def s3_admin_settings(integration_settings: Settings) -> S3AdminSettings:
+    admin_settings = S3AdminSettings()
+    if admin_settings.s3_admin_access_key_id == integration_settings.s3_access_key_id:
+        pytest.fail("integration S3 administrator and application keys must be distinct")
+    return admin_settings
+
+
+@pytest.fixture(scope="session")
+def migrated_stack(
+    integration_settings: Settings,
+    s3_admin_settings: S3AdminSettings,
+    run_oz: CliRunner,
+) -> Settings:
     """Apply migrations and idempotently initialize buckets for workflow tests."""
 
     try:
@@ -74,11 +86,10 @@ def migrated_stack(integration_settings: Settings) -> Settings:
     except Exception as exc:
         pytest.fail(f"PostgreSQL migration failed: {type(exc).__name__}")
 
-    storage = S3BlobStorage(integration_settings)
-    try:
-        storage.initialize_buckets(integration_settings.required_buckets)
-    except Exception as exc:
-        pytest.fail(f"S3 bucket initialization failed: {type(exc).__name__}")
+    # The CLI loads the admin settings itself. Keeping this as a dependency makes
+    # missing or accidentally shared credentials fail before any S3 mutation.
+    assert s3_admin_settings.s3_admin_access_key_id
+    run_oz("storage", "init")
     return integration_settings
 
 
@@ -97,8 +108,31 @@ def s3_storage(migrated_stack: Settings) -> S3BlobStorage:
 
 
 @pytest.fixture(scope="session")
-def s3_test_admin_client(migrated_stack: Settings) -> BaseClient:
+def s3_test_admin_client(
+    migrated_stack: Settings,
+    s3_admin_settings: S3AdminSettings,
+) -> BaseClient:
     """Raw client used only to simulate out-of-band corruption in tests."""
+
+    return cast(
+        BaseClient,
+        boto3.client(
+            "s3",
+            endpoint_url=migrated_stack.s3_endpoint_url,
+            region_name=migrated_stack.s3_region,
+            aws_access_key_id=s3_admin_settings.s3_admin_access_key_id,
+            aws_secret_access_key=(s3_admin_settings.s3_admin_secret_access_key.get_secret_value()),
+            config=BotoConfig(
+                signature_version="s3v4",
+                s3={"addressing_style": ("path" if migrated_stack.s3_force_path_style else "auto")},
+            ),
+        ),
+    )
+
+
+@pytest.fixture(scope="session")
+def s3_application_client(migrated_stack: Settings) -> BaseClient:
+    """Raw S3 client signed with the normal data-plane credential."""
 
     return cast(
         BaseClient,
@@ -112,6 +146,23 @@ def s3_test_admin_client(migrated_stack: Settings) -> BaseClient:
                 signature_version="s3v4",
                 s3={"addressing_style": ("path" if migrated_stack.s3_force_path_style else "auto")},
             ),
+        ),
+    )
+
+
+@pytest.fixture(scope="session")
+def s3_application_iam_client(migrated_stack: Settings) -> BaseClient:
+    """IAM client signed with the data-plane key for negative authorization tests."""
+
+    return cast(
+        BaseClient,
+        boto3.client(
+            "iam",
+            endpoint_url=migrated_stack.s3_endpoint_url,
+            region_name=migrated_stack.s3_region,
+            aws_access_key_id=migrated_stack.s3_access_key_id,
+            aws_secret_access_key=migrated_stack.s3_secret_access_key.get_secret_value(),
+            config=BotoConfig(signature_version="v4"),
         ),
     )
 
@@ -142,11 +193,18 @@ def run_oz() -> CliRunner:
         *arguments: str,
         check: bool = True,
         timeout: float = 90,
+        disable_admin_credentials: bool = False,
     ) -> subprocess.CompletedProcess[str]:
+        environment = os.environ.copy()
+        if disable_admin_credentials:
+            # Explicit empty values override a developer's optional .env file.
+            # Normal commands ignore these fields; storage init must reject them.
+            environment["S3_ADMIN_ACCESS_KEY_ID"] = ""
+            environment["S3_ADMIN_SECRET_ACCESS_KEY"] = ""
         completed = subprocess.run(
             [sys.executable, "-m", "oz.cli", *arguments],
             cwd=REPOSITORY_ROOT,
-            env=os.environ.copy(),
+            env=environment,
             text=True,
             capture_output=True,
             timeout=timeout,

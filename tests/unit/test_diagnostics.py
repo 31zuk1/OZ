@@ -34,6 +34,16 @@ def test_doctor_warns_for_external_hostname_containing_postgres(tmp_path: Path) 
     assert "evil-postgres.example.test" in items[0].detail
 
 
+def test_doctor_warns_when_test_only_private_http_access_is_enabled(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path, oz_http_allow_private_networks_for_tests=True)
+    items = []
+
+    _check_exposure(settings, items)
+
+    assert items[0].status is CheckStatus.WARNING
+    assert "test-only private HTTP network access is enabled" in items[0].detail
+
+
 def test_doctor_warns_without_deleting_oz_partial_files(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     scratch = settings.resolved_scratch_root()

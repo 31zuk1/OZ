@@ -35,19 +35,10 @@ from oz.storage.base import (
     BlobNotFoundError,
     BlobStorage,
     BlobVerification,
-    content_addressed_key,
     validate_sha256,
 )
 
 _COPY_CHUNK_BYTES = 1024 * 1024
-
-
-class AccessTierStorageConflict(RuntimeError):
-    """A non-public artifact would expose bytes through the public bucket."""
-
-
-class DuplicateRawObjectError(RuntimeError):
-    """The same content address already exists in both raw buckets."""
 
 
 class ScratchCleanupError(RuntimeError):
@@ -60,6 +51,8 @@ class IngestResult:
     artifact_id: uuid.UUID
     source_locator_id: uuid.UUID
     observation_id: uuid.UUID
+    storage_backend_id: uuid.UUID
+    blob_location_id: uuid.UUID
     sha256: str
     size_bytes: int
     media_type: str
@@ -183,6 +176,9 @@ class IngestService:
                 user_agent=self._settings.oz_user_agent,
                 media_type_override=media_type,
                 client=client,
+                allow_private_networks_for_tests=(
+                    self._settings.oz_http_allow_private_networks_for_tests
+                ),
             )
             staged = acquisition.staged
             metadata = acquisition.metadata
@@ -222,25 +218,51 @@ class IngestService:
                 _cleanup_staged(staged, active_error)
 
     def verify(self, sha256: str) -> BlobVerification:
-        """Stream a database-referenced object and update verification time on success."""
+        """Verify every copy reachable through the configured logical backend."""
 
         digest = validate_sha256(sha256)
         blob = self._repository.get_blob(digest)
         if blob is None:
             raise KeyError(f"unknown blob: {digest}")
-        verification = self._storage.verify_blob(
-            bucket=blob.bucket,
-            object_key=blob.object_key,
-            expected_sha256=blob.sha256,
-            expected_size=blob.size_bytes,
+        locations = self._repository.list_blob_locations(
+            sha256=digest,
+            storage_backend_name=self._settings.oz_storage_backend_name,
         )
-        if not verification.matches:
+        if not locations:
+            raise BlobNotFoundError("no copy exists in the configured storage backend")
+
+        missing = 0
+        corrupt = 0
+        for location in locations:
+            try:
+                verification = self._storage.verify_blob(
+                    bucket=location.bucket,
+                    object_key=location.object_key,
+                    expected_sha256=blob.sha256,
+                    expected_size=blob.size_bytes,
+                )
+            except BlobNotFoundError:
+                missing += 1
+                self._repository.mark_blob_location_state(location.id, state="missing")
+                continue
+            if not verification.matches:
+                corrupt += 1
+                self._repository.mark_blob_location_state(location.id, state="corrupt")
+                continue
+            self._repository.mark_blob_location_verified(location.id)
+
+        if corrupt:
             raise BlobIntegrityError(
-                f"stored object verification failed: expected {blob.sha256}/{blob.size_bytes}, "
-                f"got {verification.sha256}/{verification.size_bytes}"
+                f"storage verification failed for {corrupt} copy or copies: "
+                "SHA-256 or size mismatch"
             )
-        self._repository.mark_blob_verified(digest)
-        return verification
+        if missing:
+            raise BlobNotFoundError(f"{missing} storage copy or copies are missing")
+        return BlobVerification(
+            sha256=blob.sha256,
+            size_bytes=blob.size_bytes,
+            matches=True,
+        )
 
     def export(self, sha256: str, destination: Path) -> ExportResult:
         """Verify into scratch, then publish a byte-identical destination safely."""
@@ -249,6 +271,13 @@ class IngestService:
         blob = self._repository.get_blob(digest)
         if blob is None:
             raise KeyError(f"unknown blob: {digest}")
+        locations = self._repository.list_blob_locations(
+            sha256=digest,
+            storage_backend_name=self._settings.oz_storage_backend_name,
+        )
+        if not locations:
+            raise BlobNotFoundError("no copy exists in the configured storage backend")
+        location = locations[0]
         if destination.exists():
             raise FileExistsError(f"destination already exists: {destination}")
         if destination.exists() and destination.is_dir():
@@ -271,14 +300,23 @@ class IngestService:
             ) as temporary:
                 scratch_path = Path(temporary.name)
                 os.chmod(scratch_path, 0o600)
-                with self._storage.get_blob(blob.bucket, blob.object_key) as body:
-                    while chunk := body.read(_COPY_CHUNK_BYTES):
-                        temporary.write(chunk)
-                        digest_state.update(chunk)
-                        size_bytes += len(chunk)
+                try:
+                    body_context = self._storage.get_blob(
+                        location.bucket,
+                        location.object_key,
+                    )
+                    with body_context as body:
+                        while chunk := body.read(_COPY_CHUNK_BYTES):
+                            temporary.write(chunk)
+                            digest_state.update(chunk)
+                            size_bytes += len(chunk)
+                except BlobNotFoundError:
+                    self._repository.mark_blob_location_state(location.id, state="missing")
+                    raise
                 temporary.flush()
                 os.fsync(temporary.fileno())
             if digest_state.hexdigest() != blob.sha256 or size_bytes != blob.size_bytes:
+                self._repository.mark_blob_location_state(location.id, state="corrupt")
                 raise BlobIntegrityError("refusing to export bytes that fail database verification")
 
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -290,7 +328,7 @@ class IngestService:
                 publish.flush()
                 os.fsync(publish.fileno())
 
-            self._repository.mark_blob_verified(digest)
+            self._repository.mark_blob_location_verified(location.id)
             return ExportResult(sha256=digest, size_bytes=size_bytes, destination=destination)
         except BaseException as exc:
             active_error = exc
@@ -314,7 +352,10 @@ class IngestService:
         redirect_chain: list[dict[str, Any]] | None = None,
         source_metadata: dict[str, Any] | None = None,
     ) -> IngestResult:
-        bucket = self._choose_raw_bucket(staged, access_tier)
+        existing_blob = self._repository.get_blob(staged.sha256)
+        if existing_blob is not None and existing_blob.size_bytes != staged.size_bytes:
+            raise BlobIntegrityError("database size conflicts with freshly hashed source")
+        bucket = self._settings.raw_bucket_for(access_tier)
         put = self._storage.put_blob(
             bucket=bucket,
             source_path=staged.path,
@@ -330,6 +371,9 @@ class IngestService:
             bucket=bucket,
             object_key=put.head.object_key,
             storage_etag=put.head.etag,
+            storage_backend_name=self._settings.oz_storage_backend_name,
+            storage_backend_type=self._settings.oz_storage_backend_type,
+            storage_classification=access_tier.value,
             storage_metadata_json=put.head.metadata,
             locator_kind=locator_kind,
             locator_uri=locator_uri,
@@ -346,6 +390,8 @@ class IngestService:
             artifact_id=recorded.artifact_id,
             source_locator_id=recorded.source_locator_id,
             observation_id=recorded.observation_id,
+            storage_backend_id=recorded.storage_backend_id,
+            blob_location_id=recorded.blob_location_id,
             sha256=staged.sha256,
             size_bytes=staged.size_bytes,
             media_type=staged.media_type,
@@ -354,41 +400,6 @@ class IngestService:
             storage_etag=put.head.etag,
             uploaded=put.uploaded,
         )
-
-    def _choose_raw_bucket(self, staged: StagedBlob, access_tier: AccessTier) -> str:
-        public = self._settings.s3_bucket_public_raw
-        restricted = self._settings.s3_bucket_restricted_raw
-        existing_blob = self._repository.get_blob(staged.sha256)
-        if existing_blob is not None:
-            if existing_blob.bucket not in {public, restricted}:
-                raise BlobIntegrityError(
-                    "database blob bucket is not one of the configured raw buckets"
-                )
-            if existing_blob.size_bytes != staged.size_bytes:
-                raise BlobIntegrityError("database size conflicts with freshly hashed source")
-            if existing_blob.object_key != content_addressed_key(staged.sha256):
-                raise BlobIntegrityError("database object key is not content-addressed")
-            if access_tier is not AccessTier.PUBLIC and existing_blob.bucket == public:
-                raise AccessTierStorageConflict(
-                    "non-public artifact cannot reference a blob in the public raw bucket"
-                )
-            return existing_blob.bucket
-
-        public_head = self._storage.head_blob(public, content_addressed_key(staged.sha256))
-        restricted_head = self._storage.head_blob(restricted, content_addressed_key(staged.sha256))
-        if public_head is not None and restricted_head is not None:
-            raise DuplicateRawObjectError(
-                "content address already exists in both raw buckets; operator repair is required"
-            )
-        if restricted_head is not None:
-            return restricted
-        if public_head is not None:
-            if access_tier is not AccessTier.PUBLIC:
-                raise AccessTierStorageConflict(
-                    "non-public artifact cannot adopt an orphan in the public raw bucket"
-                )
-            return public
-        return self._settings.raw_bucket_for(access_tier)
 
     def _record_failure(
         self,
@@ -426,10 +437,8 @@ def _safe_error(exc: BaseException) -> str:
     if isinstance(
         exc,
         (
-            AccessTierStorageConflict,
             BlobIntegrityError,
             BlobNotFoundError,
-            DuplicateRawObjectError,
             HttpAcquisitionError,
             SourceTooLargeError,
         ),

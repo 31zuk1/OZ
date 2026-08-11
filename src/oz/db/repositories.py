@@ -20,7 +20,9 @@ from .models import (
     AcquisitionRun,
     Artifact,
     Blob,
+    BlobLocation,
     SourceLocator,
+    StorageBackend,
     ensure_utc,
     utc_now,
 )
@@ -42,7 +44,19 @@ class InvalidRunTransitionError(ProvenanceRepositoryError):
 
 
 class BlobConflictError(ProvenanceRepositoryError):
-    """Raised when one digest is associated with conflicting storage facts."""
+    """Raised when one digest is associated with conflicting byte facts."""
+
+
+class BlobLocationConflictError(ProvenanceRepositoryError):
+    """Raised when a physical storage location has conflicting facts."""
+
+
+class StorageBackendConflictError(ProvenanceRepositoryError):
+    """Raised when a stable backend name changes type."""
+
+
+class AmbiguousBlobLocationError(ProvenanceRepositoryError):
+    """Raised when a caller has not selected one of multiple blob copies."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +65,8 @@ class SuccessRecord:
 
     run_id: uuid.UUID
     blob_sha256: str
+    storage_backend_id: uuid.UUID
+    blob_location_id: uuid.UUID
     artifact_id: uuid.UUID
     source_locator_id: uuid.UUID
     observation_id: uuid.UUID
@@ -70,6 +86,8 @@ class ProvenanceCounts:
     """Small aggregate used by diagnostics and integration tests."""
 
     blobs: int
+    storage_backends: int
+    blob_locations: int
     artifacts: int
     source_locators: int
     acquisition_runs: int
@@ -133,6 +151,9 @@ class ProvenanceRepository:
         bucket: str,
         object_key: str,
         storage_etag: str | None,
+        storage_backend_name: str,
+        storage_backend_type: str,
+        storage_classification: str,
         locator_kind: SourceKind,
         locator_uri: str,
         normalized_uri: str,
@@ -152,7 +173,15 @@ class ProvenanceRepository:
         is always inserted, preserving every acquisition act.
         """
 
-        self._validate_blob_input(sha256, size_bytes, bucket, object_key)
+        self._validate_blob_input(sha256, size_bytes)
+        self._validate_location_input(
+            bucket=bucket,
+            object_key=object_key,
+            sha256=sha256,
+            storage_backend_name=storage_backend_name,
+            storage_backend_type=storage_backend_type,
+            storage_classification=storage_classification,
+        )
         self._validate_locator(locator_uri, normalized_uri)
         observed = utc_now() if observed_at is None else ensure_utc(observed_at)
 
@@ -163,9 +192,20 @@ class ProvenanceRepository:
                 sha256=sha256,
                 size_bytes=size_bytes,
                 media_type=media_type,
+            )
+            storage_backend = self._upsert_storage_backend(
+                session,
+                name=storage_backend_name,
+                backend_type=storage_backend_type,
+            )
+            blob_location = self._upsert_blob_location(
+                session,
+                blob_sha256=blob.sha256,
+                storage_backend_id=storage_backend.id,
                 bucket=bucket,
                 object_key=object_key,
                 storage_etag=storage_etag,
+                storage_classification=storage_classification,
                 storage_metadata_json=storage_metadata_json,
             )
             artifact_id = self._upsert_artifact(
@@ -185,6 +225,7 @@ class ProvenanceRepository:
                 run_id=run.id,
                 source_locator_id=locator_id,
                 artifact_id=artifact_id,
+                blob_location_id=blob_location.id,
                 observed_at=observed,
                 http_status=http_status,
                 response_headers_json=dict(response_headers_json or {}),
@@ -200,6 +241,8 @@ class ProvenanceRepository:
             result = SuccessRecord(
                 run_id=run.id,
                 blob_sha256=blob.sha256,
+                storage_backend_id=storage_backend.id,
+                blob_location_id=blob_location.id,
                 artifact_id=artifact_id,
                 source_locator_id=locator_id,
                 observation_id=observation.id,
@@ -293,6 +336,63 @@ class ProvenanceRepository:
         with self._session_factory() as session:
             return session.get(Blob, sha256)
 
+    def get_storage_backend(self, name: str) -> StorageBackend | None:
+        """Return a backend by its stable environment-configured name."""
+
+        statement = select(StorageBackend).where(StorageBackend.name == name)
+        with self._session_factory() as session:
+            return session.scalar(statement)
+
+    def get_blob_location(
+        self,
+        sha256: str,
+        *,
+        storage_backend_name: str,
+        bucket: str | None = None,
+    ) -> BlobLocation | None:
+        """Select one copy, rejecting an ambiguous backend-only lookup."""
+
+        statement = (
+            select(BlobLocation)
+            .join(StorageBackend)
+            .where(
+                BlobLocation.blob_sha256 == sha256,
+                StorageBackend.name == storage_backend_name,
+            )
+            .order_by(BlobLocation.created_at, BlobLocation.id)
+        )
+        if bucket is not None:
+            statement = statement.where(BlobLocation.bucket == bucket)
+        with self._session_factory() as session:
+            locations = list(session.scalars(statement.limit(2)))
+        if len(locations) > 1:
+            raise AmbiguousBlobLocationError(
+                f"multiple locations for SHA-256 {sha256} in backend "
+                f"{storage_backend_name!r}; select a bucket"
+            )
+        return locations[0] if locations else None
+
+    def list_blob_locations(
+        self,
+        *,
+        sha256: str | None = None,
+        storage_backend_name: str | None = None,
+    ) -> list[BlobLocation]:
+        """List independently verifiable copies in deterministic order."""
+
+        statement = select(BlobLocation).order_by(
+            BlobLocation.created_at,
+            BlobLocation.id,
+        )
+        if sha256 is not None:
+            statement = statement.where(BlobLocation.blob_sha256 == sha256)
+        if storage_backend_name is not None:
+            statement = statement.join(StorageBackend).where(
+                StorageBackend.name == storage_backend_name
+            )
+        with self._session_factory() as session:
+            return list(session.scalars(statement))
+
     def get_run(self, run_id: uuid.UUID) -> AcquisitionRun | None:
         """Return a detached acquisition run, if present."""
 
@@ -324,19 +424,39 @@ class ProvenanceRepository:
         with self._session_factory() as session:
             return list(session.scalars(statement))
 
-    def mark_blob_verified(self, sha256: str, *, verified_at: datetime | None = None) -> datetime:
-        """Record a successful full byte-and-size verification."""
+    def mark_blob_location_verified(
+        self,
+        location_id: uuid.UUID,
+        *,
+        verified_at: datetime | None = None,
+    ) -> datetime:
+        """Record successful byte-and-size verification for one copy only."""
 
         timestamp = utc_now() if verified_at is None else ensure_utc(verified_at)
         with self._session_factory.begin() as session:
-            blob = session.execute(
-                select(Blob).where(Blob.sha256 == sha256).with_for_update()
+            location = session.execute(
+                select(BlobLocation).where(BlobLocation.id == location_id).with_for_update()
             ).scalar_one_or_none()
-            if blob is None:
-                raise KeyError(f"unknown blob: {sha256}")
-            blob.last_verified_at = timestamp
+            if location is None:
+                raise KeyError(f"unknown blob location: {location_id}")
+            location.last_verified_at = timestamp
+            location.state = "available"
             session.flush()
         return timestamp
+
+    def mark_blob_location_state(self, location_id: uuid.UUID, *, state: str) -> None:
+        """Record detected absence or corruption for one storage copy."""
+
+        if state not in {"available", "missing", "corrupt"}:
+            raise ValueError("state must be available, missing, or corrupt")
+        with self._session_factory.begin() as session:
+            location = session.execute(
+                select(BlobLocation).where(BlobLocation.id == location_id).with_for_update()
+            ).scalar_one_or_none()
+            if location is None:
+                raise KeyError(f"unknown blob location: {location_id}")
+            location.state = state
+            session.flush()
 
     def counts(self) -> ProvenanceCounts:
         """Return row counts without loading provenance records."""
@@ -344,6 +464,9 @@ class ProvenanceRepository:
         with self._session_factory() as session:
             return ProvenanceCounts(
                 blobs=session.scalar(select(func.count()).select_from(Blob)) or 0,
+                storage_backends=session.scalar(select(func.count()).select_from(StorageBackend))
+                or 0,
+                blob_locations=session.scalar(select(func.count()).select_from(BlobLocation)) or 0,
                 artifacts=session.scalar(select(func.count()).select_from(Artifact)) or 0,
                 source_locators=session.scalar(select(func.count()).select_from(SourceLocator))
                 or 0,
@@ -366,20 +489,30 @@ class ProvenanceRepository:
             count, oldest = session.execute(statement).one()
         return RunningRunSummary(count=int(count or 0), oldest_started_at=oldest)
 
-    def count_nonpublic_artifacts_in_bucket(self, bucket: str) -> int:
-        """Count access-tier violations in one raw bucket."""
+    def count_nonpublic_observations_in_public_locations(self, bucket: str) -> int:
+        """Count observations that directly link non-public data to a public copy."""
 
         statement = (
             select(func.count())
-            .select_from(Artifact)
-            .join(Blob, Blob.sha256 == Artifact.blob_sha256)
+            .select_from(AcquisitionObservation)
+            .join(Artifact, Artifact.id == AcquisitionObservation.artifact_id)
+            .join(
+                BlobLocation,
+                BlobLocation.id == AcquisitionObservation.blob_location_id,
+            )
             .where(
-                Blob.bucket == bucket,
                 Artifact.access_tier != AccessTier.PUBLIC,
+                BlobLocation.bucket == bucket,
+                BlobLocation.storage_classification == AccessTier.PUBLIC.value,
             )
         )
         with self._session_factory() as session:
             return int(session.scalar(statement) or 0)
+
+    def count_nonpublic_artifacts_in_bucket(self, bucket: str) -> int:
+        """Backward-compatible alias for the observation-level invariant check."""
+
+        return self.count_nonpublic_observations_in_public_locations(bucket)
 
     def database_revisions(self) -> tuple[str, ...]:
         """Return applied Alembic revision identifiers (empty before migration)."""
@@ -418,26 +551,15 @@ class ProvenanceRepository:
         sha256: str,
         size_bytes: int,
         media_type: str | None,
-        bucket: str,
-        object_key: str,
-        storage_etag: str | None,
-        storage_metadata_json: Mapping[str, Any] | None,
     ) -> Blob:
         statement = (
             pg_insert(Blob)
             .values(
                 sha256=sha256,
                 size_bytes=size_bytes,
-                media_type=media_type,
-                bucket=bucket,
-                object_key=object_key,
-                storage_etag=storage_etag,
-                storage_metadata_json=dict(storage_metadata_json or {}),
+                detected_media_type=media_type,
             )
-            # Concurrent identical inserts can race on either the SHA primary
-            # key or the redundant (bucket, object_key) unique constraint.
-            # An untargeted DO NOTHING converges safely on both arbiters.
-            .on_conflict_do_nothing()
+            .on_conflict_do_nothing(index_elements=[Blob.sha256])
         )
         session.execute(statement)
         blob = session.execute(
@@ -447,28 +569,94 @@ class ProvenanceRepository:
         conflicts: list[str] = []
         if blob.size_bytes != size_bytes:
             conflicts.append(f"size {blob.size_bytes} != {size_bytes}")
-        if blob.bucket != bucket:
-            conflicts.append(f"bucket {blob.bucket!r} != {bucket!r}")
-        if blob.object_key != object_key:
-            conflicts.append(f"object key {blob.object_key!r} != {object_key!r}")
         if conflicts:
             raise BlobConflictError(
                 f"conflicting facts for SHA-256 {sha256}: " + "; ".join(conflicts)
             )
 
-        # Media type and object metadata may be learned after an initially
-        # metadata-poor ingest; never replace a non-null/non-empty value.
-        if blob.media_type is None and media_type is not None:
-            blob.media_type = media_type
-        # ETags are provider- and transfer-specific storage metadata, not byte
-        # identity. ``record_success`` is reached only after the S3 boundary has
-        # rehashed an existing object or completed a conditional upload, so the
-        # currently observed value may safely replace a stale provider value.
-        if storage_etag is not None:
-            blob.storage_etag = storage_etag
-        if not blob.storage_metadata_json and storage_metadata_json:
-            blob.storage_metadata_json = dict(storage_metadata_json)
+        # Detection may improve after an initially metadata-poor ingest, but a
+        # later source declaration must not rewrite an existing byte fact.
+        if blob.detected_media_type is None and media_type is not None:
+            blob.detected_media_type = media_type
         return blob
+
+    @staticmethod
+    def _upsert_storage_backend(
+        session: Session,
+        *,
+        name: str,
+        backend_type: str,
+    ) -> StorageBackend:
+        statement = (
+            pg_insert(StorageBackend)
+            .values(name=name, backend_type=backend_type)
+            .on_conflict_do_nothing(constraint="uq_storage_backends_name")
+        )
+        session.execute(statement)
+        backend = session.execute(
+            select(StorageBackend).where(StorageBackend.name == name).with_for_update()
+        ).scalar_one()
+        if backend.backend_type != backend_type:
+            raise StorageBackendConflictError(
+                f"storage backend {name!r} is {backend.backend_type!r}, not {backend_type!r}"
+            )
+        return backend
+
+    @classmethod
+    def _upsert_blob_location(
+        cls,
+        session: Session,
+        *,
+        blob_sha256: str,
+        storage_backend_id: uuid.UUID,
+        bucket: str,
+        object_key: str,
+        storage_etag: str | None,
+        storage_classification: str,
+        storage_metadata_json: Mapping[str, Any] | None,
+    ) -> BlobLocation:
+        statement = (
+            pg_insert(BlobLocation)
+            .values(
+                blob_sha256=blob_sha256,
+                storage_backend_id=storage_backend_id,
+                bucket=bucket,
+                object_key=object_key,
+                storage_etag=storage_etag,
+                storage_classification=storage_classification,
+                state="available",
+                storage_metadata_json=dict(storage_metadata_json or {}),
+            )
+            .on_conflict_do_nothing(constraint="uq_blob_locations_backend_bucket_object_key")
+        )
+        session.execute(statement)
+        location = session.execute(
+            select(BlobLocation)
+            .where(
+                BlobLocation.storage_backend_id == storage_backend_id,
+                BlobLocation.bucket == bucket,
+                BlobLocation.object_key == object_key,
+            )
+            .with_for_update()
+        ).scalar_one()
+        if location.blob_sha256 != blob_sha256:
+            raise BlobLocationConflictError(
+                f"storage location {bucket!r}/{object_key!r} belongs to "
+                f"SHA-256 {location.blob_sha256}, not {blob_sha256}"
+            )
+
+        location.storage_classification = cls._escalate_storage_classification(
+            current=location.storage_classification,
+            observed=storage_classification,
+        )
+        # ETags are provider- and transfer-specific metadata, not identity. This
+        # method is reached only after full verification or conditional create.
+        if storage_etag is not None:
+            location.storage_etag = storage_etag
+        if not location.storage_metadata_json and storage_metadata_json:
+            location.storage_metadata_json = dict(storage_metadata_json)
+        location.state = "available"
+        return location
 
     @staticmethod
     def _upsert_artifact(
@@ -529,16 +717,56 @@ class ProvenanceRepository:
         return session.execute(statement).scalar_one()
 
     @staticmethod
-    def _validate_blob_input(sha256: str, size_bytes: int, bucket: str, object_key: str) -> None:
+    def _validate_blob_input(sha256: str, size_bytes: int) -> None:
         if _SHA256_RE.fullmatch(sha256) is None:
             raise ValueError("sha256 must be exactly 64 lowercase hexadecimal characters")
         if size_bytes < 0:
             raise ValueError("size_bytes must be nonnegative")
+
+    @staticmethod
+    def _validate_location_input(
+        *,
+        sha256: str,
+        bucket: str,
+        object_key: str,
+        storage_backend_name: str,
+        storage_backend_type: str,
+        storage_classification: str,
+    ) -> None:
         if not bucket:
             raise ValueError("bucket must not be empty")
+        if not storage_backend_name.strip():
+            raise ValueError("storage_backend_name must not be empty")
+        if not storage_backend_type.strip():
+            raise ValueError("storage_backend_type must not be empty")
+        if storage_classification not in {
+            AccessTier.PUBLIC.value,
+            AccessTier.INTERNAL.value,
+            AccessTier.RESTRICTED.value,
+            AccessTier.NDA.value,
+        }:
+            raise ValueError("new storage locations require a known access classification")
         expected_key = f"sha256/{sha256[:2]}/{sha256[2:4]}/{sha256}"
         if object_key != expected_key:
             raise ValueError(f"object_key must be content-addressed: {expected_key}")
+
+    @staticmethod
+    def _escalate_storage_classification(*, current: str, observed: str) -> str:
+        """Apply a monotonic sensitivity lattice; never weaken a location."""
+
+        if current == "unknown":
+            raise BlobLocationConflictError(
+                "legacy storage classification is unknown; operator review is required"
+            )
+        rank = {
+            AccessTier.PUBLIC.value: 0,
+            AccessTier.INTERNAL.value: 1,
+            AccessTier.RESTRICTED.value: 2,
+            AccessTier.NDA.value: 3,
+        }
+        if current not in rank or observed not in rank:
+            raise BlobLocationConflictError("unsupported storage classification")
+        return current if rank[current] >= rank[observed] else observed
 
     @staticmethod
     def _validate_locator(uri: str, normalized_uri: str) -> None:
@@ -556,7 +784,9 @@ class ProvenanceRepository:
 
 
 __all__ = [
+    "AmbiguousBlobLocationError",
     "BlobConflictError",
+    "BlobLocationConflictError",
     "FailedObservationRecord",
     "InvalidRunTransitionError",
     "ProvenanceCounts",
@@ -564,5 +794,6 @@ __all__ = [
     "ProvenanceRepositoryError",
     "RunNotFoundError",
     "RunningRunSummary",
+    "StorageBackendConflictError",
     "SuccessRecord",
 ]

@@ -39,6 +39,7 @@ def _ingest_file(
     source: Path,
     *,
     source_uri: str,
+    access_tier: str = "public",
 ) -> dict[str, Any]:
     return _json_result(
         run_oz(
@@ -46,7 +47,7 @@ def _ingest_file(
             "file",
             str(source),
             "--access-tier",
-            "public",
+            access_tier,
             "--source-uri",
             source_uri,
             "--media-type",
@@ -86,6 +87,47 @@ def test_storage_init_is_idempotent(
     for bucket in migrated_stack.required_buckets:
         assert bucket in first.stdout
         assert f"{bucket}: already exists" in second.stdout
+
+
+def test_normal_commands_do_not_load_storage_administrator_credentials(
+    tmp_path: Path,
+    run_oz: CliRunner,
+) -> None:
+    source = tmp_path / "application-only-command.bin"
+    source.write_bytes(b"application-only-command-" + uuid.uuid4().bytes)
+    ingested = _json_result(
+        run_oz(
+            "ingest",
+            "file",
+            str(source),
+            "--access-tier",
+            "public",
+            "--source-uri",
+            f"urn:oz:integration:application-only:{uuid.uuid4()}",
+            disable_admin_credentials=True,
+        )
+    )
+
+    verified = _json_result(
+        run_oz(
+            "blob",
+            "verify",
+            str(ingested["sha256"]),
+            disable_admin_credentials=True,
+        )
+    )
+    assert verified["verified"] is True
+    assert run_oz("doctor", disable_admin_credentials=True).returncode == 0
+
+    init = run_oz(
+        "storage",
+        "init",
+        check=False,
+        disable_admin_credentials=True,
+    )
+    assert init.returncode == 2
+    assert "s3_admin_access_key_id" in init.stderr
+    assert "s3_admin_secret_access_key" in init.stderr
 
 
 def test_file_ingest_deduplicates_bytes_but_records_each_source_and_observation(
@@ -210,6 +252,79 @@ def test_file_ingest_deduplicates_bytes_but_records_each_source_and_observation(
     assert "FileExistsError" in refused.stderr
 
 
+def test_same_sha_has_public_and_restricted_locations_with_exact_observation_links(
+    tmp_path: Path,
+    db_engine: Engine,
+    s3_storage: S3BlobStorage,
+    run_oz: CliRunner,
+) -> None:
+    payload = b"OZ dual-classification bytes\n" + uuid.uuid4().bytes
+    source = tmp_path / "dual-classification.bin"
+    source.write_bytes(payload)
+
+    public = _ingest_file(
+        run_oz,
+        source,
+        source_uri=f"urn:oz:integration:public-source:{uuid.uuid4()}",
+        access_tier="public",
+    )
+    restricted = _ingest_file(
+        run_oz,
+        source,
+        source_uri=f"urn:oz:integration:restricted-source:{uuid.uuid4()}",
+        access_tier="restricted",
+    )
+
+    assert public["sha256"] == restricted["sha256"]
+    assert public["storage_backend_id"] == restricted["storage_backend_id"]
+    assert public["blob_location_id"] != restricted["blob_location_id"]
+    assert public["artifact_id"] != restricted["artifact_id"]
+    assert public["bucket"] != restricted["bucket"]
+    assert public["object_key"] == restricted["object_key"]
+    assert s3_storage.head_blob(public["bucket"], public["object_key"]) is not None
+    assert s3_storage.head_blob(restricted["bucket"], restricted["object_key"]) is not None
+
+    with db_engine.connect() as connection:
+        counts = connection.execute(
+            text(
+                """
+                SELECT
+                    (SELECT count(*) FROM blobs WHERE sha256 = :sha256) AS blobs,
+                    (SELECT count(*) FROM blob_locations WHERE blob_sha256 = :sha256)
+                        AS locations,
+                    (SELECT count(*) FROM artifacts WHERE blob_sha256 = :sha256)
+                        AS artifacts
+                """
+            ),
+            {"sha256": public["sha256"]},
+        ).one()
+        observation_links = connection.execute(
+            text(
+                """
+                SELECT a.access_tier::text, bl.storage_classification, bl.bucket
+                FROM acquisition_observations AS ao
+                JOIN artifacts AS a ON a.id = ao.artifact_id
+                JOIN blob_locations AS bl ON bl.id = ao.blob_location_id
+                WHERE ao.id IN (
+                    CAST(:public_observation AS uuid),
+                    CAST(:restricted_observation AS uuid)
+                )
+                ORDER BY a.access_tier::text
+                """
+            ),
+            {
+                "public_observation": public["observation_id"],
+                "restricted_observation": restricted["observation_id"],
+            },
+        ).all()
+
+    assert counts == (1, 2, 2)
+    assert {(row[0], row[1], row[2]) for row in observation_links} == {
+        ("public", "public", public["bucket"]),
+        ("restricted", "restricted", restricted["bucket"]),
+    }
+
+
 def test_concurrent_file_ingest_converges_on_one_blob_and_two_observations(
     tmp_path: Path,
     db_engine: Engine,
@@ -291,8 +406,11 @@ def test_reingest_refreshes_provider_specific_etag_without_changing_byte_identit
     stale_etag = "stale-provider-specific-etag"
     with db_engine.begin() as connection:
         connection.execute(
-            text("UPDATE blobs SET storage_etag = :etag WHERE sha256 = :sha256"),
-            {"etag": stale_etag, "sha256": first["sha256"]},
+            text(
+                "UPDATE blob_locations SET storage_etag = :etag "
+                "WHERE id = CAST(:location_id AS uuid)"
+            ),
+            {"etag": stale_etag, "location_id": first["blob_location_id"]},
         )
 
     second = _ingest_file(
@@ -303,8 +421,8 @@ def test_reingest_refreshes_provider_specific_etag_without_changing_byte_identit
 
     with db_engine.connect() as connection:
         stored_etag = connection.scalar(
-            text("SELECT storage_etag FROM blobs WHERE sha256 = :sha256"),
-            {"sha256": first["sha256"]},
+            text("SELECT storage_etag FROM blob_locations WHERE id = CAST(:location_id AS uuid)"),
+            {"location_id": first["blob_location_id"]},
         )
     assert second["sha256"] == first["sha256"]
     assert second["object_uploaded"] is False
@@ -315,6 +433,7 @@ def test_reingest_refreshes_provider_specific_etag_without_changing_byte_identit
 def test_locator_seen_bounds_follow_observation_time_not_insert_order(
     tmp_path: Path,
     db_engine: Engine,
+    migrated_stack: Settings,
     run_oz: CliRunner,
 ) -> None:
     source = tmp_path / "locator-time-source.bin"
@@ -339,6 +458,9 @@ def test_locator_seen_bounds_follow_observation_time_not_insert_order(
             bucket=str(ingested["bucket"]),
             object_key=str(ingested["object_key"]),
             storage_etag=str(ingested["storage_etag"]),
+            storage_backend_name=migrated_stack.oz_storage_backend_name,
+            storage_backend_type=migrated_stack.oz_storage_backend_type,
+            storage_classification=AccessTier.PUBLIC.value,
             locator_kind=SourceKind.FILE,
             locator_uri=locator_uri,
             normalized_uri=locator_uri,
@@ -363,6 +485,7 @@ def test_locator_seen_bounds_follow_observation_time_not_insert_order(
 
 def test_verify_detects_missing_and_modified_objects_then_accepts_restoration(
     tmp_path: Path,
+    db_engine: Engine,
     s3_storage: S3BlobStorage,
     s3_test_admin_client: BaseClient,
     run_oz: CliRunner,
@@ -385,6 +508,14 @@ def test_verify_detects_missing_and_modified_objects_then_accepts_restoration(
         missing = run_oz("blob", "verify", digest, check=False)
         assert missing.returncode == 1
         assert "BlobNotFoundError" in missing.stderr
+        with db_engine.connect() as connection:
+            assert (
+                connection.scalar(
+                    text("SELECT state FROM blob_locations WHERE id = CAST(:location_id AS uuid)"),
+                    {"location_id": result["blob_location_id"]},
+                )
+                == "missing"
+            )
 
         _put_test_bytes(
             s3_test_admin_client,
@@ -404,6 +535,14 @@ def test_verify_detects_missing_and_modified_objects_then_accepts_restoration(
         mismatch = run_oz("blob", "verify", digest, check=False)
         assert mismatch.returncode == 1
         assert "BlobIntegrityError" in mismatch.stderr
+        with db_engine.connect() as connection:
+            assert (
+                connection.scalar(
+                    text("SELECT state FROM blob_locations WHERE id = CAST(:location_id AS uuid)"),
+                    {"location_id": result["blob_location_id"]},
+                )
+                == "corrupt"
+            )
     finally:
         _put_test_bytes(
             s3_test_admin_client,
@@ -415,6 +554,16 @@ def test_verify_detects_missing_and_modified_objects_then_accepts_restoration(
 
     restored = _json_result(run_oz("blob", "verify", digest))
     assert restored["verified"] is True
+    with db_engine.connect() as connection:
+        state, last_verified_at = connection.execute(
+            text(
+                "SELECT state, last_verified_at FROM blob_locations "
+                "WHERE id = CAST(:location_id AS uuid)"
+            ),
+            {"location_id": result["blob_location_id"]},
+        ).one()
+    assert state == "available"
+    assert last_verified_at is not None
 
 
 def test_url_ingest_uses_only_a_local_http_server_and_records_http_evidence(
@@ -537,6 +686,7 @@ def test_doctor_rejects_nonpublic_artifact_referencing_public_raw(
         source_uri=f"urn:oz:integration:tier-invariant:{uuid.uuid4()}",
     )
     unsafe_artifact_id = uuid.uuid4()
+    original_artifact_id = str(result["artifact_id"])
     with db_engine.begin() as connection:
         connection.execute(
             text(
@@ -552,12 +702,33 @@ def test_doctor_rejects_nonpublic_artifact_referencing_public_raw(
             ),
             {"id": str(unsafe_artifact_id), "sha256": result["sha256"]},
         )
+        connection.execute(
+            text(
+                "UPDATE acquisition_observations SET artifact_id = CAST(:artifact_id AS uuid) "
+                "WHERE id = CAST(:observation_id AS uuid)"
+            ),
+            {
+                "artifact_id": str(unsafe_artifact_id),
+                "observation_id": result["observation_id"],
+            },
+        )
     try:
         completed = run_oz("doctor", check=False)
         assert completed.returncode == 1
-        assert "non-public artifact(s) reference public raw objects" in completed.stdout
+        assert "non-public observation(s) reference public raw locations" in completed.stdout
     finally:
         with db_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE acquisition_observations "
+                    "SET artifact_id = CAST(:artifact_id AS uuid) "
+                    "WHERE id = CAST(:observation_id AS uuid)"
+                ),
+                {
+                    "artifact_id": original_artifact_id,
+                    "observation_id": result["observation_id"],
+                },
+            )
             connection.execute(
                 text("DELETE FROM artifacts WHERE id = CAST(:id AS uuid)"),
                 {"id": str(unsafe_artifact_id)},
@@ -579,8 +750,11 @@ def test_doctor_rejects_blob_in_unconfigured_raw_bucket(
     original_bucket = str(result["bucket"])
     with db_engine.begin() as connection:
         connection.execute(
-            text("UPDATE blobs SET bucket = 'retired-raw-bucket' WHERE sha256 = :sha256"),
-            {"sha256": result["sha256"]},
+            text(
+                "UPDATE blob_locations SET bucket = 'retired-raw-bucket' "
+                "WHERE id = CAST(:location_id AS uuid)"
+            ),
+            {"location_id": result["blob_location_id"]},
         )
     try:
         completed = run_oz("doctor", check=False)
@@ -589,15 +763,95 @@ def test_doctor_rejects_blob_in_unconfigured_raw_bucket(
     finally:
         with db_engine.begin() as connection:
             connection.execute(
-                text("UPDATE blobs SET bucket = :bucket WHERE sha256 = :sha256"),
-                {"bucket": original_bucket, "sha256": result["sha256"]},
+                text(
+                    "UPDATE blob_locations SET bucket = :bucket "
+                    "WHERE id = CAST(:location_id AS uuid)"
+                ),
+                {"bucket": original_bucket, "location_id": result["blob_location_id"]},
             )
+
+
+def test_application_credential_cannot_delete_raw_objects_or_change_bucket_policy(
+    tmp_path: Path,
+    migrated_stack: Settings,
+    s3_application_client: BaseClient,
+    run_oz: CliRunner,
+) -> None:
+    source = tmp_path / "application-permissions.bin"
+    source.write_bytes(b"application-permissions-" + uuid.uuid4().bytes)
+    ingested = _ingest_file(
+        run_oz,
+        source,
+        source_uri=f"urn:oz:integration:application-permissions:{uuid.uuid4()}",
+    )
+
+    with pytest.raises(ClientError) as delete_error:
+        s3_application_client.delete_object(
+            Bucket=str(ingested["bucket"]),
+            Key=str(ingested["object_key"]),
+        )
+    assert str(delete_error.value.response.get("Error", {}).get("Code")) in {
+        "AccessDenied",
+        "Forbidden",
+        "403",
+    }
+
+    with pytest.raises(ClientError) as policy_error:
+        s3_application_client.put_bucket_policy(
+            Bucket=migrated_stack.s3_bucket_public_raw,
+            Policy=json.dumps(
+                {
+                    "Version": "2012-10-17",
+                    "Statement": [],
+                }
+            ),
+        )
+    assert str(policy_error.value.response.get("Error", {}).get("Code")) in {
+        "AccessDenied",
+        "Forbidden",
+        "403",
+    }
+
+    assert _json_result(run_oz("blob", "verify", str(ingested["sha256"]))) == {
+        "sha256": ingested["sha256"],
+        "size_bytes": ingested["size_bytes"],
+        "verified": True,
+    }
+
+
+def test_application_credential_cannot_change_iam_policy(
+    migrated_stack: Settings,
+    s3_application_iam_client: BaseClient,
+) -> None:
+    with pytest.raises(ClientError) as error:
+        s3_application_iam_client.put_user_policy(
+            UserName=migrated_stack.s3_application_user,
+            PolicyName="forbidden-self-escalation",
+            PolicyDocument=json.dumps(
+                {
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {
+                            "Effect": "Allow",
+                            "Action": "s3:*",
+                            "Resource": "*",
+                        }
+                    ],
+                }
+            ),
+        )
+    response = error.value.response
+    error_code = response.get("Error", {}).get("Code") or response.get("Code")
+    assert str(error_code) in {
+        "AccessDenied",
+        "Forbidden",
+        "403",
+    }
 
 
 def test_anonymous_s3_write_is_rejected(
     migrated_stack: Settings,
     s3_unsigned_client: BaseClient,
-    s3_test_admin_client: BaseClient,
 ) -> None:
     key = f"anonymous-write-probe/{uuid.uuid4().hex}"
     error_code: str | None = None
@@ -610,9 +864,5 @@ def test_anonymous_s3_write_is_rejected(
     except ClientError as exc:
         error_code = str(exc.response.get("Error", {}).get("Code"))
     else:
-        s3_test_admin_client.delete_object(
-            Bucket=migrated_stack.s3_bucket_exports,
-            Key=key,
-        )
         pytest.fail("SeaweedFS accepted an anonymous object write")
     assert error_code in {"AccessDenied", "Forbidden", "403"}

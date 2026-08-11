@@ -59,10 +59,9 @@ addopts = "-ra --strict-config --strict-markers"
 testpaths = ["tests"]
 markers = [
   "integration: requires PostgreSQL and an S3-compatible endpoint",
-  "persistence: exercises Docker Compose service restart persistence",
+  "persistence: exercises Docker Compose container-recreation persistence",
 ]
 
 [tool.coverage.run]
 source = ["oz"]
 branch = true
-

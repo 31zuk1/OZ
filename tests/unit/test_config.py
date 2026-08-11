@@ -92,6 +92,20 @@ def test_settings_validate_http_timeout(timeout: float) -> None:
         make_settings({"oz_http_timeout_seconds": timeout})
 
 
+def test_private_http_network_escape_hatch_defaults_off_and_requires_explicit_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OZ_HTTP_ALLOW_PRIVATE_NETWORKS_FOR_TESTS", raising=False)
+    monkeypatch.delenv("oz_http_allow_private_networks_for_tests", raising=False)
+    assert make_settings().oz_http_allow_private_networks_for_tests is False
+    assert (
+        make_settings(
+            {"oz_http_allow_private_networks_for_tests": True}
+        ).oz_http_allow_private_networks_for_tests
+        is True
+    )
+
+
 def test_settings_require_nonblank_user_agent_and_credentials() -> None:
     with pytest.raises(ValidationError):
         make_settings({"oz_user_agent": "   "})

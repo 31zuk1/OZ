@@ -11,13 +11,14 @@ import typer
 from pydantic import ValidationError
 
 from oz import __version__
-from oz.config import Settings
+from oz.config import S3AdminSettings, Settings
 from oz.db.repositories import ProvenanceRepository
 from oz.db.session import create_session_factory, engine_from_settings
 from oz.diagnostics import CheckStatus, run_doctor
 from oz.domain import AccessTier
 from oz.ingest.service import IngestResult, IngestService
 from oz.storage.s3 import S3BlobStorage
+from oz.storage.seaweed_iam import SeaweedIAMProvisioner
 
 app = typer.Typer(
     name="oz",
@@ -78,8 +79,15 @@ def storage_init_command() -> None:
     """Create all required buckets without changing existing buckets."""
 
     settings = _load_settings()
-    storage = S3BlobStorage(settings)
+    admin_settings = _load_admin_settings()
+    if settings.s3_access_key_id == admin_settings.s3_admin_access_key_id:
+        _fail("S3 application and administrator access keys must be distinct")
+    storage = S3BlobStorage.for_admin(settings, admin_settings)
     created = _call_or_exit(lambda: storage.initialize_buckets(settings.required_buckets))
+    if settings.s3_iam_provisioning_mode == "seaweedfs":
+        _call_or_exit(lambda: SeaweedIAMProvisioner(settings, admin_settings).provision())
+    application_storage = S3BlobStorage(settings)
+    _call_or_exit(lambda: _require_application_buckets(application_storage, settings))
     created_set = set(created)
     for bucket in settings.required_buckets:
         state = "created" if bucket in created_set else "already exists"
@@ -207,6 +215,17 @@ def _load_settings() -> Settings:
         raise typer.Exit(code=2) from None
 
 
+def _load_admin_settings() -> S3AdminSettings:
+    try:
+        return S3AdminSettings()
+    except ValidationError as exc:
+        typer.echo("Invalid storage administrator configuration:", err=True)
+        for error in exc.errors(include_input=False, include_url=False):
+            field = ".".join(str(item) for item in error["loc"])
+            typer.echo(f"- {field}: {error['msg']}", err=True)
+        raise typer.Exit(code=2) from None
+
+
 def _build_service() -> tuple[IngestService, Callable[[], None]]:
     settings = _load_settings()
     engine = engine_from_settings(settings)
@@ -225,6 +244,12 @@ def _call_or_exit[T](call: Callable[[], T]) -> T:
         raise
     except Exception as exc:
         _fail(_safe_cli_error(exc))
+
+
+def _require_application_buckets(storage: S3BlobStorage, settings: Settings) -> None:
+    for bucket in settings.required_buckets:
+        if not storage.bucket_exists(bucket):
+            raise RuntimeError("application credential cannot access a required bucket")
 
 
 def _safe_cli_error(exc: BaseException) -> str:
@@ -246,6 +271,8 @@ def _print_ingest_result(result: IngestResult) -> None:
                 "artifact_id": str(result.artifact_id),
                 "source_locator_id": str(result.source_locator_id),
                 "observation_id": str(result.observation_id),
+                "storage_backend_id": str(result.storage_backend_id),
+                "blob_location_id": str(result.blob_location_id),
                 "sha256": result.sha256,
                 "size_bytes": result.size_bytes,
                 "media_type": result.media_type,

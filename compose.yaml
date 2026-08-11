@@ -116,9 +116,14 @@ services:
       - -ip.bind=0.0.0.0
       - -port=8333
       - -port.iceberg=0
+      # IAM mutation remains admin-authenticated; application credentials are
+      # provisioned with a data-plane-only policy by `oz storage init`.
+      - -iam.readOnly=false
     environment:
-      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?copy .env.example to .env and set S3_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?copy .env.example to .env and set S3_SECRET_ACCESS_KEY}
+      # SeaweedFS 4.41 documents these as fallback administrator credentials.
+      # They bootstrap embedded IAM and are never selected by normal OZ commands.
+      AWS_ACCESS_KEY_ID: ${S3_ADMIN_ACCESS_KEY_ID:?copy .env.example to .env and set S3_ADMIN_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${S3_ADMIN_SECRET_ACCESS_KEY:?copy .env.example to .env and set S3_ADMIN_SECRET_ACCESS_KEY}
     ports:
       - "${OZ_S3_BIND_HOST:-127.0.0.1}:8333:8333"
     depends_on:
