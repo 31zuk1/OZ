@@ -30,9 +30,6 @@ jobs:
       S3_BUCKET_RESTRICTED_RAW: oz-ci-restricted-raw
       S3_BUCKET_DERIVED: oz-ci-derived
       S3_BUCKET_EXPORTS: oz-ci-exports
-      OZ_OBJECT_DATA_ROOT: ${{ runner.temp }}/oz-kernel/object-data
-      OZ_POSTGRES_DATA_ROOT: ${{ runner.temp }}/oz-kernel/postgres-data
-      OZ_SCRATCH_ROOT: ${{ runner.temp }}/oz-kernel/scratch
       OZ_MAX_DOWNLOAD_BYTES: "10485760"
       OZ_HTTP_TIMEOUT_SECONDS: "10"
       OZ_HTTP_ALLOW_PRIVATE_NETWORKS_FOR_TESTS: "true"
@@ -44,6 +41,28 @@ jobs:
       OZ_INTEGRATION_COMPOSE_SAFE: "1"
 
     steps:
+      - name: Prepare disposable bind roots
+        shell: bash
+        run: |
+          set -euo pipefail
+          oz_ci_root="$RUNNER_TEMP/oz-kernel"
+          object_root="$oz_ci_root/object-data"
+          postgres_root="$oz_ci_root/postgres-data"
+          scratch_root="$oz_ci_root/scratch"
+
+          mkdir -p \
+            "$object_root/seaweed/master" \
+            "$object_root/seaweed/volume" \
+            "$object_root/seaweed/filer" \
+            "$postgres_root" \
+            "$scratch_root"
+
+          {
+            printf '%s\n' "OZ_OBJECT_DATA_ROOT=$object_root"
+            printf '%s\n' "OZ_POSTGRES_DATA_ROOT=$postgres_root"
+            printf '%s\n' "OZ_SCRATCH_ROOT=$scratch_root"
+          } >> "$GITHUB_ENV"
+
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,9 +76,6 @@ jobs:
 
       - name: Sync locked Python environment
         run: uv sync --frozen --all-groups
-
-      - name: Prepare disposable bind roots
-        run: mkdir -p "$OZ_OBJECT_DATA_ROOT" "$OZ_POSTGRES_DATA_ROOT" "$OZ_SCRATCH_ROOT"
 
       - name: Validate Compose configuration
         run: docker compose config --quiet

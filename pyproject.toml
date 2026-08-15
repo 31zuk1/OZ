@@ -24,6 +24,7 @@ oz = "oz.cli:app"
 
 [dependency-groups]
 dev = [
+  "actionlint-py==1.7.12.24",
   "mypy>=1.17,<2",
   "pytest>=8.4,<9",
   "pytest-cov>=6.2,<7",

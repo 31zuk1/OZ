@@ -9,6 +9,9 @@ if ! command -v uv >/dev/null 2>&1; then
   exit 127
 fi
 
+echo "==> GitHub Actions workflow validation (actionlint 1.7.12)"
+uv run --frozen actionlint
+
 echo "==> format check"
 uv run --frozen ruff format --check .
 
